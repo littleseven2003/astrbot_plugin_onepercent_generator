@@ -1833,6 +1833,26 @@ class LaunchListRegressionRevisionTests(unittest.TestCase):
             "PC / PS4",
         )
 
+    def test_sync_note_date_is_compared_with_launch_date(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform,
+        )
+
+        later = (
+            "2020 年 9 月 28 日首发于 PC，"
+            "PS5（2024 年 9 月 28 日与 Xbox 版同步上线）。"
+        )
+        same_year_later = (
+            "2020 年 9 月 28 日首发于 PC，"
+            "PS5（2020 年 10 月 1 日与 Xbox 版同步上线）。"
+        )
+        same_day = "首发平台为 PC、PS4（2020 年 9 月 28 日同步发售）。"
+        self.assertEqual(extract_launch_platform(later), "PC")
+        self.assertEqual(extract_launch_platform(same_year_later), "PC")
+        self.assertEqual(
+            extract_launch_platform(same_day), "PC / PlayStation 4"
+        )
+
     def test_platforms_after_parenthetical_note_are_kept(self):
         from astrbot_plugin_onepercent_generator.post_process import (
             extract_launch_platform,

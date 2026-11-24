@@ -740,7 +740,34 @@ def _split_platform_tokens(text: str) -> list[str]:
     return tokens
 
 
-def _classify_parenthetical(token: str) -> tuple[str, str]:
+def _note_date_is_later(note_text: str, reference) -> bool:
+    """注记里的日期是否晚于已知首发日。
+
+    `reference` 为素材里与发售动作同句的最早日期；没有基准时无法判断，
+    返回 False，保持「同步发售」的原口径。
+    """
+    if not reference:
+        return False
+    ref_year, ref_month, ref_day = reference
+    for _position, year, month, day in _iter_date_parts(note_text):
+        if year != ref_year:
+            if year > ref_year:
+                return True
+            continue
+        if month is None or ref_month is None:
+            continue
+        if month != ref_month:
+            if month > ref_month:
+                return True
+            continue
+        if day is not None and ref_day is not None and day > ref_day:
+            return True
+    return False
+
+
+def _classify_parenthetical(
+    token: str, reference_date=None
+) -> tuple[str, str]:
     """去掉括号注记并返回其语义。
 
     语义：`annotation` 普通注记（如「（Steam）」）；`port_target` 前一个
@@ -759,7 +786,10 @@ def _classify_parenthetical(token: str) -> tuple[str, str]:
     if _PLATFORM_RELATIVE_DELAY_RE.search(note_text):
         return stripped, "later"
     if _PLATFORM_SYNC_NOTE_RE.search(note_text):
-        # 带日期的同步发售（「2020 年 9 月 28 日同步发售」）仍是首发说明。
+        # 带日期的同步发售：日期晚于已知首发日时按后续发布处理；
+        # 同日或没有更早基准时仍按首发说明保留。
+        if _note_date_is_later(note_text, reference_date):
+            return stripped, "later"
         return stripped, "annotation"
     if _PLATFORM_ABSOLUTE_DATE_RE.search(note_text):
         return stripped, "later"
@@ -778,12 +808,13 @@ def _fold_xbox_series_slash(text: str) -> str:
     )
 
 
-def _platforms_in_list(text: str) -> list[str]:
+def _platforms_in_list(text: str, reference_date=None) -> list[str]:
     """按完整 token 解析平台列表；遇到否定或后续发布分句就停止。
 
     逗号切分后逐个 token 判定：否定分句（「不包括 PS5」）与后续发布
     分句（「PS5 版于次年推出」）都不属于首发列表；同句内的「PC、PS4
-    并于次年移植」只取标记前的平台。
+    并于次年移植」只取标记前的平台。括号内日期晚于 `reference_date`
+    时按后续发布处理。
     """
     text = _fold_xbox_series_slash(text)
     tokens = _split_platform_tokens(text)
@@ -791,7 +822,7 @@ def _platforms_in_list(text: str) -> list[str]:
     seen: set[str] = set()
     for index, token in enumerate(tokens):
         token = re.sub(r"^(?:以及|和|及|与)[ \t]*", "", token)
-        token, note = _classify_parenthetical(token)
+        token, note = _classify_parenthetical(token, reference_date)
         if note in {"negated", "later"}:
             # 括号只否定当前平台；后面的平台仍在首发列表里，继续读取。
             continue
@@ -838,13 +869,14 @@ def extract_launch_platform(facts: str) -> str:
     PS5 是后续移植，不算首发平台。
     """
     text = str(facts or "")
+    reference_date = extract_release_date(text)
     for pattern in _LAUNCH_PLATFORM_PATTERNS:
         for match in pattern.finditer(text):
             candidate = _normalize_platform_text(match.group(1))
             # 「不包括 / 不含 / 非」是排除说法，不能当首发依据，继续找正例。
             if _PLATFORM_NEGATION_RE.match(candidate):
                 continue
-            found = _platforms_in_list(candidate)
+            found = _platforms_in_list(candidate, reference_date)
             if found:
                 return " / ".join(found)
     return ""
