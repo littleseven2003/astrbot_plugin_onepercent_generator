@@ -1784,6 +1784,27 @@ class LaunchListRegressionRevisionTests(unittest.TestCase):
             normalize_platform_value("PC / PS4（同步发售）"), "PC / PS4"
         )
 
+    def test_delay_note_wins_over_sync_or_launch_marker(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform, normalize_platform_value,
+        )
+
+        cases = (
+            "首发平台为 PC，PS5（首发后移植）。",
+            "首发平台为 PC，PS5（首发后推出）。",
+            "首发平台为 PC，PS5（次年与 Xbox 版同步上线）。",
+        )
+        for facts in cases:
+            with self.subTest(facts=facts):
+                self.assertEqual(extract_launch_platform(facts), "PC")
+        self.assertEqual(
+            normalize_platform_value("PC / PS5（首发后移植）"), "PC"
+        )
+        self.assertEqual(
+            normalize_platform_value("PC / PS5（次年与 Xbox 版同步上线）"),
+            "PC",
+        )
+
     def test_platforms_after_parenthetical_note_are_kept(self):
         from astrbot_plugin_onepercent_generator.post_process import (
             extract_launch_platform,

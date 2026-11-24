@@ -707,10 +707,13 @@ _PLATFORM_PORT_TARGET_RE = re.compile(
 )
 # 「同步发售」「同时上线」「首发」是首发说明，不能当成后续发布。
 _PLATFORM_SYNC_NOTE_RE = re.compile(r"同步|同时|同日|首发|一起|一同")
-_PLATFORM_LATER_NOTE_RE = re.compile(
+# 明确的延后标记优先于「同步/首发」：`首发后移植`、`次年与 Xbox 版
+# 同步上线` 都说明该平台本身不是首发。
+_PLATFORM_DELAY_NOTE_RE = re.compile(
     r"随后|之后|后来|后续|次年|翌年|稍后|晚些|明年|下一年|"
-    r"(?:19|20)\d{2}\s*年|推出|上市|发行|上线|移植|登陆"
+    r"(?:19|20)\d{2}\s*年|首发后|推出后|发售后|上市后|上线后|移植后"
 )
+_PLATFORM_RELEASE_NOTE_RE = re.compile(r"推出|上市|发行|上线|移植|登陆")
 
 
 def _split_platform_tokens(text: str) -> list[str]:
@@ -750,11 +753,13 @@ def _classify_parenthetical(token: str) -> tuple[str, str]:
     stripped = _PLATFORM_PAREN_RE.sub(" ", token).strip()
     if _CLAUSE_NEGATION_RE.search(note_text):
         return stripped, "negated"
-    if _PLATFORM_SYNC_NOTE_RE.search(note_text):
-        return stripped, "annotation"
     if _PLATFORM_PORT_TARGET_RE.search(note_text):
         return stripped, "port_target"
-    if _PLATFORM_LATER_NOTE_RE.search(note_text):
+    if _PLATFORM_DELAY_NOTE_RE.search(note_text):
+        return stripped, "later"
+    if _PLATFORM_SYNC_NOTE_RE.search(note_text):
+        return stripped, "annotation"
+    if _PLATFORM_RELEASE_NOTE_RE.search(note_text):
         return stripped, "later"
     return stripped, "annotation"
 
