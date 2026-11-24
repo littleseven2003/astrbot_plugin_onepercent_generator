@@ -947,6 +947,71 @@ def _parenthetical_is_launch_note(note_text: str) -> bool:
     return bool(_PLATFORM_SYNC_NOTE_RE.search(note_text))
 
 
+def _sentence_spans(text: str) -> list[tuple[int, int]]:
+    """按句号/分号/换行切句，返回每句的起止位置。"""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for match in re.finditer(r"[。；;\n]", text):
+        spans.append((start, match.start()))
+        start = match.end()
+    spans.append((start, len(text)))
+    return spans
+
+
+def _reference_candidates(sentence_text: str, offset: int):
+    """句子/分句里可作首发基准的日期（忽略括号内容，计入同步首发注记）。"""
+    candidates = [
+        (offset + item_position, year, month, day)
+        for item_position, year, month, day in _iter_date_parts(
+            _mask_parentheticals(sentence_text)
+        )
+    ]
+    for paren_start, _paren_end, note_text in _iter_parentheticals(sentence_text):
+        if not _parenthetical_is_launch_note(note_text):
+            continue
+        for item_position, year, month, day in _iter_date_parts(note_text):
+            candidates.append(
+                (offset + paren_start + item_position, year, month, day)
+            )
+    return candidates
+
+
+def _best_reference(candidates, position: int):
+    """精度优先（日 > 月 > 年），同精度取离 `position` 最近的日期。"""
+    def score(item):
+        item_position, _year, month, day = item
+        precision = 3 if day is not None else 2 if month is not None else 1
+        return (-precision, abs(item_position - position))
+
+    best = min(candidates, key=score)
+    return best[1], best[2], best[3]
+
+
+def _previous_launch_reference(text: str, sentence_start: int):
+    """上一句若写的是本作发售/首发事件，取其日期作为基准。
+
+    排除前作、预告片、公布等非本作首发句，避免跨句时拿错日期。
+    """
+    spans = _sentence_spans(text)
+    current_index = None
+    for index, (start, _end) in enumerate(spans):
+        if start >= sentence_start:
+            current_index = index
+            break
+    if not current_index:
+        return None
+    for previous_start, previous_end in reversed(spans[:current_index]):
+        sentence = text[previous_start:previous_end]
+        if not _RELEASE_VERBS.search(sentence):
+            continue
+        if re.search(r"前作|预告|公布|续作", sentence):
+            continue
+        candidates = _reference_candidates(sentence, previous_start)
+        if candidates:
+            return _best_reference(candidates, previous_end)
+    return None
+
+
 def _launch_reference_date(
     text: str, position: int
 ) -> tuple[int, int | None, int | None] | None:
@@ -954,45 +1019,28 @@ def _launch_reference_date(
 
     分句内先忽略括号内容取日期，避免括号里的移植/上线日顶替本作首发日；
     括号注记若是「同步发售」这类本作首发说明，其日期仍计入。分句没有
-    日期时退回同句最近的日期。多个日期按精度优先（年-月-日 > 年-月 >
-    年），同精度取离首发短语最近的。
+    日期时退回同句（忽略括号）的日期，仍没有则回看上一句的本作发售/
+    首发事件。多个日期按精度优先（年-月-日 > 年-月 > 年），同精度取
+    最近的那个。
     """
     start, end = _sentence_bounds(text, position)
     clause_start, clause_end = _clause_bounds(text, start, end, position)
-    clause_text = text[clause_start:clause_end]
-    candidates = [
-        (clause_start + item_position, year, month, day)
+    candidates = _reference_candidates(
+        text[clause_start:clause_end], clause_start
+    )
+    if candidates:
+        return _best_reference(candidates, position)
+
+    sentence_candidates = [
+        (start + item_position, year, month, day)
         for item_position, year, month, day in _iter_date_parts(
-            _mask_parentheticals(clause_text)
+            _mask_parentheticals(text[start:end])
         )
     ]
-    for paren_start, _paren_end, note_text in _iter_parentheticals(clause_text):
-        if not _parenthetical_is_launch_note(note_text):
-            continue
-        for item_position, year, month, day in _iter_date_parts(note_text):
-            candidates.append(
-                (clause_start + paren_start + item_position, year, month, day)
-            )
-    offset = clause_start
-    if not candidates:
-        sentence_text = text[start:end]
-        candidates = [
-            (start + item_position, year, month, day)
-            for item_position, year, month, day in _iter_date_parts(
-                _mask_parentheticals(sentence_text)
-            )
-        ]
-        offset = start
-        if not candidates:
-            return None
+    if sentence_candidates:
+        return _best_reference(sentence_candidates, position)
 
-    def score(item):
-        item_position, _year, month, day = item
-        precision = 3 if day is not None else 2 if month is not None else 1
-        return (-precision, abs(offset + item_position - position))
-
-    best = min(candidates, key=score)
-    return best[1], best[2], best[3]
+    return _previous_launch_reference(text, start)
 
 
 def extract_release_date(facts: str) -> tuple[int, int | None, int | None] | None:

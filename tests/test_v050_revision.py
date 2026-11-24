@@ -1887,6 +1887,21 @@ class LaunchListRegressionRevisionTests(unittest.TestCase):
             with self.subTest(facts=facts):
                 self.assertEqual(extract_launch_platform(facts), expected)
 
+    def test_reference_date_falls_back_to_previous_launch_sentence(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform,
+        )
+
+        cases = {
+            "本作于 2020 年 9 月 28 日首发。首发平台为 "
+            "PC，PS5（2020 年 10 月 1 日与 Xbox 版同步上线）。": "PC",
+            "本作于 2020 年 9 月 28 日首发。首发平台为 "
+            "PC，PS5（2024 年 9 月 28 日与 Xbox 版同步上线）。": "PC",
+        }
+        for facts, expected in cases.items():
+            with self.subTest(facts=facts):
+                self.assertEqual(extract_launch_platform(facts), expected)
+
     def test_platforms_after_parenthetical_note_are_kept(self):
         from astrbot_plugin_onepercent_generator.post_process import (
             extract_launch_platform,
