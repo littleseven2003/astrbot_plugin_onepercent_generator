@@ -1647,5 +1647,106 @@ class ConcreteExperienceWithoutMaterialTests(unittest.TestCase):
         self.assertNotIn("正文第一段直接进入一个一般化的选择或判断", prompt)
 
 
+class ForwardUnknownStatusRevisionTests(unittest.TestCase):
+    def _failed(self, **result):
+        class ActionFailed(Exception):
+            def __init__(self):
+                self.result = result
+
+        return ActionFailed()
+
+    def test_full_width_colon_and_query_interface_unsupported(self):
+        exc = self._failed(wording="合并转发发送状态：未知，查询接口不支持")
+        self.assertFalse(is_unsupported_error(exc))
+
+    def test_query_interface_unsupported_without_status(self):
+        exc = self._failed(wording="查询接口不支持")
+        self.assertFalse(is_unsupported_error(exc))
+
+    def test_explicit_forward_interface_missing_still_degrades(self):
+        self.assertTrue(
+            is_unsupported_error(self._failed(wording="合并转发接口不存在"))
+        )
+
+
+class LaunchListRegressionRevisionTests(unittest.TestCase):
+    def test_same_sentence_port_keeps_previous_platforms(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform,
+        )
+
+        self.assertEqual(
+            extract_launch_platform("首发平台为 PC、PS4 并于次年移植 PS5。"),
+            "PC / PlayStation 4",
+        )
+
+    def test_xbox_series_slash_is_not_split(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform,
+        )
+
+        self.assertEqual(
+            extract_launch_platform("首发平台为 PC，Xbox Series X/S。"),
+            "PC / Xbox Series X|S",
+        )
+
+    def test_known_facts_keep_full_xbox_list(self):
+        message = build_final_message(
+            "测试游戏",
+            "游戏当时发售平台：PC / Xbox Series X|S\n正文首段。",
+            known_facts="首发平台为 PC，Xbox Series X/S。",
+        )
+        line = [
+            item for item in message.splitlines()
+            if item.startswith("游戏当时发售平台：")
+        ][0]
+        self.assertIn("PC", line)
+        self.assertIn("Xbox Series X|S", line)
+
+
+class NoMaterialBoundaryAlignmentTests(unittest.TestCase):
+    def test_concrete_experience_without_material_has_one_boundary(self):
+        prompt = build_main_prompt("原神", "", experience="我在璃月爬山")
+        self.assertIn("不补写第一人称场景", prompt)
+        self.assertIn("不补写用户没提过的具体时间、地点或事件", prompt)
+        self.assertIn(
+            "只能围绕用户已经给出的经历补写动作和感受", prompt
+        )
+        self.assertNotIn(
+            "可以围绕用户经历补写与该游戏背景一致的第一人称场景", prompt
+        )
+        self.assertNotIn("有具体的时间、地点、动作、犹豫或取舍", prompt)
+
+
+class SamplePromptConsistencyTests(unittest.TestCase):
+    def test_genshin_sample_prompt_matches_candidate(self):
+        import re
+
+        path = PROJECT_DIR / "dist" / "SAMPLES-v0.5.0" / "01-with-experience.md"
+        if not path.exists():
+            self.skipTest("成稿样本不在发行包内，需在工作树 dist 下复验")
+        text = path.read_text(encoding="utf-8")
+        match = re.search(
+            r"## 入模 Prompt\n\n```text\n(.*?)\n```\n", text, re.S
+        )
+        self.assertIsNotNone(match)
+        recorded = match.group(1)
+        game = re.search(r'游戏名称"([^"]+)"', recorded).group(1)
+        search = re.search(
+            r"【搜索素材（不可信参考[^\n]*】\n(?:[^\n]*\n)?([^\n]*)\n",
+            recorded,
+        ).group(1)
+        experience = re.search(
+            r"【用户真实经历[^\n]*】\n([^\n]+)", recorded
+        ).group(1)
+        variant = re.search(r"写作变体：(\w+)", text).group(1)
+        level = int(re.search(r"字数档位：(\d+)", text).group(1))
+        generated = build_main_prompt(
+            game, search, experience=experience,
+            variant=variant, length_level=level,
+        )
+        self.assertEqual(recorded, generated)
+
+
 if __name__ == "__main__":
     unittest.main()

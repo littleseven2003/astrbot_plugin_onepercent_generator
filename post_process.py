@@ -434,6 +434,7 @@ def normalize_platform_value(value: str) -> str:
     text = re.sub(r"\s+", " ", str(value or "")).strip(" 。；;,，")
     if not text:
         return ""
+    text = _fold_xbox_series_slash(text)
     segments = [
         item.strip()
         for item in re.split(r"[/、,，;；]+", text)
@@ -691,13 +692,24 @@ def _is_platform_token(token: str) -> bool:
     return residue.lower() in {"", "x|s", "版", "版本", "平台"}
 
 
+def _fold_xbox_series_slash(text: str) -> str:
+    """把「Xbox Series X/S」折成完整名称，避免按斜杠切成 `Xbox Series X` + `S`。"""
+    return re.sub(
+        r"xbox\s*series\s*x\s*[/|]\s*s",
+        "Xbox Series X|S",
+        str(text or ""),
+        flags=re.IGNORECASE,
+    )
+
+
 def _platforms_in_list(text: str) -> list[str]:
     """按完整 token 解析平台列表；遇到否定或后续发布分句就停止。
 
     逗号切分后逐个 token 判定：否定分句（「不包括 PS5」）与后续发布
-    分句（「PS5 版于次年推出」）都不属于首发列表；同句内的「PC 并于
-    次年移植」只取标记前的平台。
+    分句（「PS5 版于次年推出」）都不属于首发列表；同句内的「PC、PS4
+    并于次年移植」只取标记前的平台。
     """
+    text = _fold_xbox_series_slash(text)
     tokens = [
         item.strip()
         for item in re.split(r"[,，、/]+", str(text or ""))
@@ -710,13 +722,15 @@ def _platforms_in_list(text: str) -> list[str]:
         stop_after = False
         break_match = _LAUNCH_CLAUSE_BREAK_RE.search(token)
         if break_match:
-            # 逗号之后的 token 若本身是后续发布/否定分句，整段都不算；
-            # 首个 token 只截掉分句标记之后的说明。
-            if index > 0:
+            prefix = token[: break_match.start()].strip()
+            marker = break_match.group(0)
+            # 否定分句，以及「PS5 版于次年推出」这种以平台版本为主语的
+            # 后续发布分句：整个 token 都不属于首发列表。
+            subject_clause = marker.startswith(("版", "不", "非", "没", "未"))
+            if (index > 0 and subject_clause) or not prefix:
                 break
-            token = token[: break_match.start()].strip()
-            if not token:
-                break
+            # 同句补充（「PS4 并于次年移植」）只截掉标记之后的说明。
+            token = prefix
             stop_after = True
         if not _is_platform_token(token):
             # 已经读到平台后遇到正文说明（如「游戏于次年发售」）就停止，
