@@ -1705,6 +1705,30 @@ class LaunchListRegressionRevisionTests(unittest.TestCase):
             "PC",
         )
 
+    def test_simultaneous_release_keeps_full_list(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform,
+        )
+
+        self.assertEqual(
+            extract_launch_platform("首发于 PC、PS4 同时发售。"),
+            "PC / PlayStation 4",
+        )
+
+    def test_negated_clause_starting_with_and_is_dropped(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform,
+        )
+
+        self.assertEqual(
+            extract_launch_platform("首发平台为 PC，PS5 并未同步发售。"),
+            "PC",
+        )
+        self.assertEqual(
+            extract_launch_platform("首发平台为 PC，PS5 并非首发。"),
+            "PC",
+        )
+
     def test_known_facts_keep_full_xbox_list(self):
         message = build_final_message(
             "测试游戏",

@@ -641,6 +641,12 @@ _LAUNCH_CLAUSE_BREAK_RE = re.compile(
 )
 # 否定说法的平台不是首发依据：「首发平台不包括 PS5」不能当 PS5。
 _PLATFORM_NEGATION_RE = re.compile(r"^\s*(?:不|非|未|没有|并非|不含)")
+# 逗号后的否定分句可能以「并」开头（「并未同步发售」「并非首发」），
+# 必须在按连接词保留前缀平台之前先识别。
+_CLAUSE_NEGATION_RE = re.compile(
+    r"并非|并未|并不|并没有|而非|不是|不包括|不包含|不含|没有|"
+    r"未同步|未发售|未推出|未上市|未登陆"
+)
 _RELEASE_VERBS = re.compile(r"发售|上市|首发|推出|发行|上线")
 
 
@@ -724,14 +730,19 @@ def _platforms_in_list(text: str) -> list[str]:
         if break_match:
             prefix = token[: break_match.start()].strip()
             marker = break_match.group(0)
-            # 逗号之后的分句：只有「并/且」这种紧接前文的并列词可以把
-            # 标记前的平台算进首发；其余标记（随后、于某年、版于、否定）
-            # 说明该 token 本身是后续发布或排除说明，整段都不算。
-            if index > 0 and marker not in {"并", "且"}:
+            suffix = token[break_match.start():]
+            # 逗号之后的分句：否定分句（「并未同步发售」「并非首发」）
+            # 整段丢弃；只有「并/且/同时」这种紧接前文的并列词才能把
+            # 标记前的平台算进首发；其余标记说明该 token 是后续发布。
+            if index > 0 and (
+                _CLAUSE_NEGATION_RE.search(suffix)
+                or marker not in {"并", "且", "同时"}
+            ):
                 break
             if not prefix:
                 break
-            # 同句补充（「PS4 并于次年移植」）只截掉标记之后的说明。
+            # 同句补充（「PS4 并于次年移植」「PS4 同时发售」）只截掉
+            # 标记之后的说明。
             token = prefix
             stop_after = True
         if not _is_platform_token(token):
