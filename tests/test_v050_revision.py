@@ -1767,6 +1767,35 @@ class LaunchListRegressionRevisionTests(unittest.TestCase):
             "PC / PlayStation 5",
         )
 
+    def test_sync_release_note_keeps_its_platform(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform, normalize_platform_value,
+        )
+
+        for facts in (
+            "首发平台为 PC、PS4（同步发售）。",
+            "首发平台为 PC、PS4 (同步发售)。",
+        ):
+            with self.subTest(facts=facts):
+                self.assertEqual(
+                    extract_launch_platform(facts), "PC / PlayStation 4"
+                )
+        self.assertEqual(
+            normalize_platform_value("PC / PS4（同步发售）"), "PC / PS4"
+        )
+
+    def test_platforms_after_parenthetical_note_are_kept(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform,
+        )
+
+        self.assertEqual(
+            extract_launch_platform(
+                "首发平台为 PC、PS4（随后移植到 PS5）、iOS 和 Android。"
+            ),
+            "PC / PlayStation 4 / iOS / Android",
+        )
+
     def test_parenthetical_port_note_keeps_full_post_field(self):
         message = build_final_message(
             "测试游戏",

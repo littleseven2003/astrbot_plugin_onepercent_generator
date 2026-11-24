@@ -705,9 +705,11 @@ _PLATFORM_PAREN_RE = re.compile(r"[（(]([^（）()]*)[）)]")
 _PLATFORM_PORT_TARGET_RE = re.compile(
     r"移植(?:到|至|去)|登陆(?:到|至)|上线(?:到|至)"
 )
+# 「同步发售」「同时上线」「首发」是首发说明，不能当成后续发布。
+_PLATFORM_SYNC_NOTE_RE = re.compile(r"同步|同时|同日|首发|一起|一同")
 _PLATFORM_LATER_NOTE_RE = re.compile(
-    r"随后|之后|后来|后续|次年|翌年|于\s*(?:19|20)\d{2}|"
-    r"推出|发售|上市|发行|上线|移植|登陆"
+    r"随后|之后|后来|后续|次年|翌年|稍后|晚些|明年|下一年|"
+    r"(?:19|20)\d{2}\s*年|推出|上市|发行|上线|移植|登陆"
 )
 
 
@@ -748,6 +750,8 @@ def _classify_parenthetical(token: str) -> tuple[str, str]:
     stripped = _PLATFORM_PAREN_RE.sub(" ", token).strip()
     if _CLAUSE_NEGATION_RE.search(note_text):
         return stripped, "negated"
+    if _PLATFORM_SYNC_NOTE_RE.search(note_text):
+        return stripped, "annotation"
     if _PLATFORM_PORT_TARGET_RE.search(note_text):
         return stripped, "port_target"
     if _PLATFORM_LATER_NOTE_RE.search(note_text):
@@ -780,7 +784,8 @@ def _platforms_in_list(text: str) -> list[str]:
         token = re.sub(r"^(?:以及|和|及|与)[ \t]*", "", token)
         token, note = _classify_parenthetical(token)
         if note in {"negated", "later"}:
-            break
+            # 括号只否定当前平台；后面的平台仍在首发列表里，继续读取。
+            continue
         if not token:
             break
         stop_after = False
@@ -812,7 +817,7 @@ def _platforms_in_list(text: str) -> list[str]:
             if generation not in seen:
                 seen.add(generation)
                 found.append((generation, display))
-        if stop_after or note == "port_target":
+        if stop_after:
             break
     return [display for _generation, display in found]
 
