@@ -1917,6 +1917,27 @@ class LaunchListRegressionRevisionTests(unittest.TestCase):
             with self.subTest(facts=facts):
                 self.assertEqual(extract_launch_platform(facts), expected)
 
+    def test_non_launch_events_are_excluded_from_reference(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform,
+        )
+
+        cases = {
+            "本作的试玩版于 2019 年 6 月上线，本作首发平台为 "
+            "PC，PS4（2020 年 9 月同步发售）。": "PC / PlayStation 4",
+            "本作的众筹于 2019 年 6 月启动，本作首发平台为 "
+            "PC，PS4（2020 年 9 月同步发售）。": "PC / PlayStation 4",
+            "本作于 2020 年 9 月 28 日首发。资料片于 2024 年 9 月 28 日上线。"
+            "首发平台为 PC，PS5（2024 年 9 月 28 日与 Xbox 版同步上线）。": "PC",
+            "本作于 2020 年 9 月 28 日正式发售，2020 年首发于 "
+            "PC，PS5（2020 年 10 月 1 日与 Xbox 版同步上线）。": "PC",
+            "前作于 2016 年发售，本作于 2020 年 9 月 28 日首发。"
+            "首发平台为 PC，PS5（2020 年 10 月 1 日与 Xbox 版同步上线）。": "PC",
+        }
+        for facts, expected in cases.items():
+            with self.subTest(facts=facts):
+                self.assertEqual(extract_launch_platform(facts), expected)
+
     def test_platforms_after_parenthetical_note_are_kept(self):
         from astrbot_plugin_onepercent_generator.post_process import (
             extract_launch_platform,
