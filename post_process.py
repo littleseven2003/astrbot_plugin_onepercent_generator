@@ -434,7 +434,7 @@ def normalize_platform_value(value: str) -> str:
     text = re.sub(r"\s+", " ", str(value or "")).strip(" 。；;,，")
     if not text:
         return ""
-    text = _fold_xbox_series_slash(text)
+    text = _fold_xbox_series_slash(_strip_platform_notes(text))
     segments = [
         item.strip()
         for item in re.split(r"[/、,，;；]+", text)
@@ -698,6 +698,15 @@ def _is_platform_token(token: str) -> bool:
     return residue.lower() in {"", "x|s", "版", "版本", "平台"}
 
 
+def _strip_platform_notes(text: str) -> str:
+    """去掉平台列表里的括号说明。
+
+    「PC、PS4（随后移植到 PS5）」里的括号只是移植注记，PS4 仍是首发
+    平台；全角与半角括号都按注记处理，避免注记里的平台名混入列表。
+    """
+    return re.sub(r"[（(][^（）()]*[）)]", " ", str(text or ""))
+
+
 def _fold_xbox_series_slash(text: str) -> str:
     """把「Xbox Series X/S」折成完整名称，避免按斜杠切成 `Xbox Series X` + `S`。"""
     return re.sub(
@@ -715,7 +724,7 @@ def _platforms_in_list(text: str) -> list[str]:
     分句（「PS5 版于次年推出」）都不属于首发列表；同句内的「PC、PS4
     并于次年移植」只取标记前的平台。
     """
-    text = _fold_xbox_series_slash(text)
+    text = _fold_xbox_series_slash(_strip_platform_notes(text))
     tokens = [
         item.strip()
         for item in re.split(r"[,，、/]+", str(text or ""))
