@@ -958,6 +958,24 @@ def _sentence_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _clause_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """按逗号/分号切分句；顿号与括号内的逗号不切分。"""
+    spans: list[tuple[int, int]] = []
+    clause_start = start
+    depth = 0
+    for index in range(start, end):
+        char = text[index]
+        if char in "（(":
+            depth += 1
+        elif char in "）)":
+            depth = max(0, depth - 1)
+        elif char in "，,;" and depth == 0:
+            spans.append((clause_start, index))
+            clause_start = index + 1
+    spans.append((clause_start, end))
+    return spans
+
+
 def _reference_candidates(sentence_text: str, offset: int):
     """句子/分句里可作首发基准的日期（忽略括号内容，计入同步首发注记）。"""
     candidates = [
@@ -1031,16 +1049,39 @@ def _launch_reference_date(
     if candidates:
         return _best_reference(candidates, position)
 
-    sentence_candidates = [
-        (start + item_position, year, month, day)
+    # 同句里排除「前作/预告/公布」分句后的日期；它们不是本作首发日。
+    sentence_candidates = []
+    for sub_start, sub_end in _clause_spans(text, start, end):
+        clause = text[sub_start:sub_end]
+        if re.search(r"前作|预告|公布|续作", clause):
+            continue
         for item_position, year, month, day in _iter_date_parts(
-            _mask_parentheticals(text[start:end])
-        )
-    ]
+            _mask_parentheticals(clause)
+        ):
+            sentence_candidates.append(
+                (sub_start + item_position, year, month, day)
+            )
     if sentence_candidates:
         return _best_reference(sentence_candidates, position)
 
-    return _previous_launch_reference(text, start)
+    previous = _previous_launch_reference(text, start)
+    if previous:
+        return previous
+
+    # 最后才用本句括号里的「同步发售」注记日期（跨句首发日优先）。
+    note_candidates = []
+    for paren_start, _paren_end, note_text in _iter_parentheticals(
+        text[start:end]
+    ):
+        if not _parenthetical_is_launch_note(note_text):
+            continue
+        for item_position, year, month, day in _iter_date_parts(note_text):
+            note_candidates.append(
+                (start + paren_start + item_position, year, month, day)
+            )
+    if note_candidates:
+        return _best_reference(note_candidates, position)
+    return None
 
 
 def extract_release_date(facts: str) -> tuple[int, int | None, int | None] | None:
