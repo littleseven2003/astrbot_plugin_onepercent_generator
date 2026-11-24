@@ -637,6 +637,11 @@ def build_main_prompt(
         requirement_improvise = (
             "- 演绎只补场景、动作和感受，不新增游戏机制、数值、剧情、版本或销量"
         )
+        if not has_material:
+            requirement_improvise = (
+                "- 只围绕用户经历补写动作、感受和取舍，不补写场景、事件、"
+                "地点、人物，也不新增游戏机制、数值、剧情、版本或销量"
+            )
     elif mode == "thin_material":
         requirement_intro = (
             "- 读起来像真人随笔：允许一般化的动作和感受，不写具体地点、"

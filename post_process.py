@@ -724,10 +724,12 @@ def _platforms_in_list(text: str) -> list[str]:
         if break_match:
             prefix = token[: break_match.start()].strip()
             marker = break_match.group(0)
-            # 否定分句，以及「PS5 版于次年推出」这种以平台版本为主语的
-            # 后续发布分句：整个 token 都不属于首发列表。
-            subject_clause = marker.startswith(("版", "不", "非", "没", "未"))
-            if (index > 0 and subject_clause) or not prefix:
+            # 逗号之后的分句：只有「并/且」这种紧接前文的并列词可以把
+            # 标记前的平台算进首发；其余标记（随后、于某年、版于、否定）
+            # 说明该 token 本身是后续发布或排除说明，整段都不算。
+            if index > 0 and marker not in {"并", "且"}:
+                break
+            if not prefix:
                 break
             # 同句补充（「PS4 并于次年移植」）只截掉标记之后的说明。
             token = prefix

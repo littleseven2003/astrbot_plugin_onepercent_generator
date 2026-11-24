@@ -1690,6 +1690,21 @@ class LaunchListRegressionRevisionTests(unittest.TestCase):
             "PC / Xbox Series X|S",
         )
 
+    def test_later_release_clause_without_conjunction_is_dropped(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform,
+        )
+
+        self.assertEqual(
+            extract_launch_platform("首发平台为 PC，PS5 随后推出。"), "PC"
+        )
+        self.assertEqual(
+            extract_launch_platform(
+                "首发平台为 PC，PS5 于 2024 年推出。"
+            ),
+            "PC",
+        )
+
     def test_known_facts_keep_full_xbox_list(self):
         message = build_final_message(
             "测试游戏",
@@ -1716,6 +1731,11 @@ class NoMaterialBoundaryAlignmentTests(unittest.TestCase):
             "可以围绕用户经历补写与该游戏背景一致的第一人称场景", prompt
         )
         self.assertNotIn("有具体的时间、地点、动作、犹豫或取舍", prompt)
+        self.assertNotIn("演绎只补场景、动作和感受", prompt)
+        self.assertIn(
+            "只围绕用户经历补写动作、感受和取舍，不补写场景、事件、地点、人物",
+            prompt,
+        )
 
 
 class SamplePromptConsistencyTests(unittest.TestCase):
