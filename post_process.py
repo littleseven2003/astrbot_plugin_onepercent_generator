@@ -44,7 +44,7 @@ _TAIL_LINE_RE = re.compile(
 )
 _PLAY_TIME_LABEL_RE = re.compile(
     r"(?:玩游戏的时间|游玩时间|游戏时间|玩的时间|入坑时间|入坑的?时间)"
-    r"\s*[：:]\s*([^\n]+)"
+    r"[ \t]*[：:][ \t]*([^\n]+)"
 )
 # 明确日期：2024年8月 / 2024年8月3日。
 _PLAY_DATE_RE = re.compile(
@@ -340,7 +340,8 @@ def strip_generated_title_and_game_name(text: str) -> str:
     # 只匹配固定说明行，不能误删正文里「这个需要加强的地方……」这类
     # 正常表达。
     result = re.sub(
-        r"^\s*[（(]?\s*这个需要加\s*[，,]\s*省得新玩家不知道[^\n]*$",
+        r"^[ \t]*[（(]?[ \t]*这个需要加[ \t]*[，,][ \t]*"
+        r"省得新玩家不知道(?:是啥|是什么)情况[ \t]*[）)]?[ \t]*$",
         '',
         result,
         flags=re.MULTILINE,
@@ -568,7 +569,7 @@ def prepare_article_body(
 
 # 正文计数排除空白与标点，只统计实际文字，用于档位验收与统计。
 _PUNCTUATION_RE = re.compile(
-    r"[\s，。；;、！!？?,.\"'“”‘’（）()【】《》〈〉…—\-－·:：/\\|]+"
+    r"[\s，。；;、！!？?,.\"'“”‘’（）()【】《》〈〉「」『』〔〕…—\-－·:：/\\|]+"
 )
 
 
@@ -619,13 +620,15 @@ _PLATFORM_DISPLAY = (
     ("PlayStation 4", "ps4", (r"playstation\s*4", r"\bps4\b", r"\bps\s*4\b")),
     ("Xbox Series X|S", "xboxseries", (r"xbox\s*series", r"xboxseries")),
     ("Xbox One", "xboxone", (r"xbox\s*one", r"xboxone")),
+    ("macOS", "macos", (r"\bmacos\b", r"mac\s*os", r"苹果电脑")),
+    ("Linux", "linux", (r"\blinux\b", r"\bsteamos\b")),
     ("PC", "pc", (r"\bpc\b", r"\bsteam\b", r"\bwindows\b")),
     ("iOS", "ios", (r"\bios\b", r"\biphone\b", r"\bipad\b")),
     ("Android", "android", (r"\bandroid\b", r"安卓")),
 )
 _LAUNCH_PLATFORM_PATTERNS = (
-    re.compile(r"首发平台\s*(?:仅为|为|是|仅|包括|包含|[:：])?\s*([^\n。；;，,]+)"),
-    re.compile(r"首发于\s*([^\n。；;，,]+)"),
+    re.compile(r"首发平台[ \t]*(?:仅为|为|是|仅|包括|包含|[:：])?[ \t]*([^\n。；;]+)"),
+    re.compile(r"首发于[ \t]*([^\n。；;]+)"),
 )
 # 首发短语只修饰紧挨着的平台或连续平台列表：遇到后续动作/移植/换年就结束。
 _LAUNCH_FOLLOW_UP_RE = re.compile(
@@ -652,11 +655,44 @@ def platform_generations(value: str) -> set[str]:
     return generations
 
 
-def extract_launch_platform(facts: str) -> str:
-    """从素材里提取明确写出的首发平台（如「首发平台仅 Nintendo Switch」）。
+def _platforms_in_list(text: str) -> list[str]:
+    """按完整 token 解析平台列表；遇到第一段非平台说明就停止。"""
+    tokens = [
+        item.strip()
+        for item in re.split(r"[,，、/]+", str(text or ""))
+        if item.strip()
+    ]
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for token in tokens:
+        token = re.sub(r"^(?:以及|和|及|与)[ \t]*", "", token)
+        matches: list[tuple[int, str, str]] = []
+        for display, generation, aliases in _PLATFORM_DISPLAY:
+            positions = [
+                match.start()
+                for alias in aliases
+                if (match := re.search(alias, token, re.IGNORECASE))
+            ]
+            if positions:
+                matches.append((min(positions), generation, display))
+        if not matches:
+            # 已经读到平台后遇到正文说明（如「游戏于次年发售」）就停止，
+            # 不能继续吞掉后文里的平台名。
+            break
+        # 同一 token 里按出现顺序保留平台（PS4 以及 PS5）。
+        matches.sort(key=lambda item: item[0])
+        for _position, generation, display in matches:
+            if generation not in seen:
+                seen.add(generation)
+                found.append((generation, display))
+    return [display for _generation, display in found]
 
-    只认紧跟首发短语的平台或连续平台列表：「首发于 PC 并于次年移植到
-    PS5」里的 PS5 是后续移植，不算首发平台。
+
+def extract_launch_platform(facts: str) -> str:
+    """从素材里提取明确写出的首发平台（支持中文顿号与英文逗号列表）。
+
+    只认紧跟首发短语的平台列表：「首发于 PC 并于次年移植到 PS5」里的
+    PS5 是后续移植，不算首发平台。
     """
     text = str(facts or "")
     for pattern in _LAUNCH_PLATFORM_PATTERNS:
@@ -665,22 +701,10 @@ def extract_launch_platform(facts: str) -> str:
             # 「不包括 / 不含 / 非」是排除说法，不能当首发依据，继续找正例。
             if _PLATFORM_NEGATION_RE.match(candidate):
                 continue
-            candidate = _normalize_platform_text(
-                _LAUNCH_FOLLOW_UP_RE.split(candidate)[0]
-            )
-            found = []
-            for display, _generation, aliases in _PLATFORM_DISPLAY:
-                positions = [
-                    match.start()
-                    for alias in aliases
-                    if (match := re.search(alias, candidate, re.IGNORECASE))
-                ]
-                if positions:
-                    found.append((min(positions), display))
+            candidate = _LAUNCH_FOLLOW_UP_RE.split(candidate)[0]
+            found = _platforms_in_list(candidate)
             if found:
-                # 按素材里出现的先后顺序输出平台列表。
-                found.sort()
-                return " / ".join(display for _position, display in found)
+                return " / ".join(found)
     return ""
 
 

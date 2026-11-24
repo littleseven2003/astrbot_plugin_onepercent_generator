@@ -98,7 +98,7 @@ ACTIVITY_FIELD_NAMES = (
 _ACTIVITY_LINE_RE = re.compile(
     r"^[ \t]*(?:" + "|".join(
         re.escape(name) for name in ACTIVITY_FIELD_NAMES
-    ) + r")\s*[：:][^\n]*$",
+    ) + r")[ \t]*[：:][^\n]*$",
     re.MULTILINE,
 )
 _INLINE_FIELD_SPLIT_RE = re.compile(
@@ -109,7 +109,7 @@ _INLINE_FIELD_SPLIT_RE = re.compile(
 _ACTIVITY_VALUE_RE = re.compile(
     r"(?:" + "|".join(
         re.escape(name) for name in ACTIVITY_FIELD_NAMES
-    ) + r")\s*[：:]\s*([^\n]*)"
+    ) + r")[ \t]*[：:][ \t]*([^\n]*)"
 )
 
 
@@ -146,7 +146,8 @@ def strip_activity_field_lines(text: str) -> str:
 
 
 _GAME_NAME_LABEL_RE = re.compile(
-    r"^\s*(?:游戏名称|游戏名)\s*[：:]\s*(.+?)\s*$", re.MULTILINE
+    r"^[ \t]*(?:游戏名称|游戏名)[ \t]*[：:][ \t]*(.+?)[ \t]*$",
+    re.MULTILINE,
 )
 
 
@@ -156,14 +157,16 @@ def _clean_game_name_block(text: str) -> str:
     支持「游戏名 / 玩游戏的时间 / 经历」三行输入：时间字段不能并进
     游戏名，否则 QQ 标题会带换行并被截断。
     """
-    cleaned = strip_activity_field_lines(text)
-    label = _GAME_NAME_LABEL_RE.search(cleaned)
+    # 必须先认「游戏名称：」标签，再剥离活动字段行：字段名列表里也
+    # 含「游戏名称」，先剥离会把游戏名一起删掉。
+    label = _GAME_NAME_LABEL_RE.search(text)
     if label:
         value = label.group(1).strip()
         # 标签后同一行可能还跟着其他字段，按既有的行内字段规则截断。
         value = _INLINE_FIELD_SPLIT_RE.split(value, maxsplit=1)[0].strip()
         if value:
             return value
+    cleaned = strip_activity_field_lines(text)
     for line in cleaned.splitlines():
         candidate = _INLINE_FIELD_SPLIT_RE.split(
             line.strip(), maxsplit=1
@@ -198,10 +201,10 @@ def _split_experience(text: str) -> tuple[str, str]:
             start = index + 1
 
     if best is None:
-        cleaned = strip_activity_field_lines(text)
         # 同一行里紧随游戏名写字段（如「原神 玩游戏的时间：半小时」）时，
-        # 在字段名前的空白处截断，字段值不进入游戏名。
-        parts = _INLINE_FIELD_SPLIT_RE.split(cleaned, maxsplit=1)
+        # 在字段名前的空白处截断，字段值不进入游戏名。先保留
+        # 「游戏名称：」标签，交给 _clean_game_name_block 读取。
+        parts = _INLINE_FIELD_SPLIT_RE.split(text, maxsplit=1)
         return _clean_game_name_block(parts[0]), ""
 
     index, marker = best
@@ -428,8 +431,8 @@ def _opening_section(experience: str, has_material: bool = True) -> str:
 - 可以写一般化的选择和感受，但不得把用户没提过的细节写成真实经历。
 - 用户给出的时长照原样保留，不额外编造日期。"""
         return """【开头与叙事】
-- 用户只给了时长或一句泛评，没有具体场景：首段仍从一个具体动作或取舍进入，用与游戏一致的一般化游玩片段补足，不写游戏简介。
-- 不得把用户没提过的具体事件、地点、人物或强烈情绪写成用户的真实经历；可以写“那阵子常……”这类一般化片段。
+- 用户只给了时长或一句泛评，没有具体场景：首段从一个一般化的动作或取舍进入，用与游戏一致的一般化游玩片段补足，不写游戏简介。
+- 不要求写具体地点或人物；不得把用户没提过的具体事件、地点或强烈情绪写成用户的真实经历，一般化动作可以写。
 - 用户给出的时长照原样保留，不额外编造日期。"""
     return """【开头与叙事】
 - 首段直接落到用户经历里的一个具体时刻、动作或取舍，不写游戏简介，不从机制、系统或玩法写起。
@@ -441,6 +444,13 @@ def is_thin_experience(experience: str) -> bool:
     """经历是否只有时长/一句泛评，缺少可写成故事的具体片段。"""
     text = str(experience or "")
     # 去掉时长与时间短语后，剩余内容过短，说明没有可用的场景细节。
+    text = re.sub(
+        r"(?:昨晚|昨天晚上|昨天|前天|今天|今早|上周[一二三四五六日天]?|"
+        r"上周末|上个月|上上个月|月初|月底|最近|去年|前年|今年|那年)"
+        r"(?:的)?",
+        "",
+        str(text or ""),
+    )
     without_time = re.sub(
         r"(?:约|大约|差不多|将近)?\s*\d+(?:\.\d+)?\s*个?\s*"
         r"(?:小时|分钟|天|周|星期|个月|年)|半小时|半个小时|"
@@ -467,9 +477,9 @@ def is_thin_experience(experience: str) -> bool:
         "",
         without_rating,
     )
-    # 低于 8 个实义字通常只有「我玩了」「挺好」这类泛评；带具体地点或
-    # 偏好（在璃月爬山、喜欢钓鱼）时按有内容处理。
-    return len(stripped) < 8
+    # 低于 5 个实义字通常只剩「我」或泛评；像「我在璃月爬山」这类
+    # 具体动作必须按有内容处理，不能仅凭字数判成薄经历。
+    return len(stripped) < 5
 
 
 
@@ -521,7 +531,15 @@ def build_main_prompt(
             "节奏与适合人群；不写具体的第一人称事件、地点、人物或日期。"
         )
 
-    if has_material:
+    thin = bool(experience) and is_thin_experience(experience)
+    if thin:
+        structure_mid = (
+            "2. 正文首段按上面的开头规则从一般化动作或取舍进入，"
+            "不写具体地点和人物，不写游戏简介\n"
+            "3. 中段写这类玩家可能遇到的取舍或一般化感受\n"
+            "4. 结尾停在具体判断或感受上，不写总结升华"
+        )
+    elif has_material:
         structure_mid = (
             "2. 正文首段按上面的开头规则进入一个具体动作、失误或取舍，"
             "不写游戏简介\n"
@@ -540,7 +558,27 @@ def build_main_prompt(
 {structure_mid}
 5. 正文 4-6 段自然段，不用小标题、编号或“游戏介绍/故事感想”这类标签"""
 
-    if has_material:
+    if thin:
+        requirement_intro = (
+            "- 读起来像真人随笔：允许一般化的动作和感受，不写具体地点、"
+            "人物或强烈情绪，少用总结句和升华句"
+        )
+        requirement_first = (
+            "- 正文第一段从一般化动作或取舍进入，不写具体地点，也不写"
+            "“这款游戏是……”“作为一款……”"
+        )
+        requirement_mid = (
+            "- 中段写这类玩家可能遇到的取舍或一般化感受；不要补出用户"
+            "没提过的具体事件"
+        )
+        requirement_genre = (
+            "- 所有判断必须符合该游戏的类型与常识；不能出现类型矛盾，"
+            "也不编造可核查的机制、数值或剧情"
+        )
+        requirement_improvise = (
+            "- 只写一般化动作和感受，不新增游戏机制、数值、剧情、版本或销量"
+        )
+    elif has_material:
         requirement_intro = (
             "- 读起来像真人发帖：有具体的时间、地点、动作、犹豫或取舍，"
             "少用总结句和升华句"

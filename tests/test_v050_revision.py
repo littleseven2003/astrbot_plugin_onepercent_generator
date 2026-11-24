@@ -745,7 +745,7 @@ class PromptConsistencyTests(unittest.TestCase):
             "原神", "素材", experience="我玩了半小时", variant="concise"
         )
         self.assertIn("用户只给了时长或一句泛评", prompt)
-        self.assertIn("首段仍从一个具体动作或取舍进入", prompt)
+        self.assertIn("首段从一个一般化的动作或取舍进入", prompt)
         self.assertNotIn("首段直接落到用户经历里的一个具体时刻", prompt)
         self.assertNotIn("从用户给出的具体场景", prompt)
         self.assertIn("不得把用户没提过的具体事件", prompt)
@@ -1181,7 +1181,7 @@ class ThinExperienceRevisionTests(unittest.TestCase):
             variant="warm",
         )
         self.assertIn("用户只给了时长或一句泛评", prompt)
-        self.assertIn("首段仍从一个具体动作或取舍进入", prompt)
+        self.assertIn("首段从一个一般化的动作或取舍进入", prompt)
         self.assertNotIn("首段直接落到用户经历里的一个具体时刻", prompt)
 
     def test_zero_material_prompt_has_no_concrete_opening_conflict(self):
@@ -1219,6 +1219,284 @@ class SampleFactTests(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 self.assertNotIn("游戏当时发售平台：PC / Switch", self._read(name))
+
+
+class AstrBotHostBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    """真实宿主异常与 SDK 响应边界。"""
+
+    async def test_real_empty_model_output_error_retries_once(self):
+        try:
+            from astrbot.core.exceptions import EmptyModelOutputError
+        except Exception:
+            self.skipTest("当前环境无真实 AstrBot core.exceptions")
+
+        class Context:
+            def __init__(self):
+                self.calls = 0
+
+            def get_all_providers(self):
+                return [FakeProvider()]
+
+            async def llm_generate(self, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    raise EmptyModelOutputError("no usable output")
+                return SimpleNamespace(
+                    role="assistant",
+                    completion_text="第二次完整正文",
+                    tools_call_name=[],
+                    tools_call_args=[],
+                    usage=None,
+                    raw_completion=None,
+                )
+
+        context = Context()
+        service = ModelService(context, {"ai_config": {
+            "source": "astrbot", "astrbot_provider_id": "p1",
+        }})
+        result = await service.generate("写文章")
+        self.assertEqual(result["content"], "第二次完整正文")
+        self.assertEqual(context.calls, 2)
+
+    async def test_real_gemini_max_tokens_is_truncation(self):
+        try:
+            from google.genai import types
+        except Exception:
+            self.skipTest("未安装 Gemini SDK")
+        raw = types.GenerateContentResponse(candidates=[
+            types.Candidate(
+                content=types.Content(parts=[types.Part(text="半截正文")]),
+                finish_reason=types.FinishReason.MAX_TOKENS,
+            )
+        ])
+        response = SimpleNamespace(
+            role="assistant",
+            completion_text="半截正文",
+            tools_call_name=[],
+            tools_call_args=[],
+            usage=None,
+            raw_completion=raw,
+        )
+
+        class Context:
+            def get_all_providers(self):
+                return [FakeProvider()]
+
+            async def llm_generate(self, **kwargs):
+                return response
+
+        service = ModelService(Context(), {"ai_config": {
+            "source": "astrbot", "astrbot_provider_id": "p1",
+        }})
+        with self.assertRaises(AIClientIncomplete):
+            await service.generate("写文章")
+
+    async def test_responses_completed_parent_with_incomplete_child(self):
+        raw = SimpleNamespace(
+            status="completed",
+            output=[SimpleNamespace(
+                type="message",
+                status="incomplete",
+                content=[SimpleNamespace(type="output_text", text="半截正文")],
+            )],
+        )
+        response = SimpleNamespace(
+            role="assistant",
+            completion_text="半截正文",
+            tools_call_name=[],
+            tools_call_args=[],
+            usage=None,
+            raw_completion=raw,
+        )
+
+        class Context:
+            def get_all_providers(self):
+                return [FakeProvider()]
+
+            async def llm_generate(self, **kwargs):
+                return response
+
+        service = ModelService(Context(), {"ai_config": {
+            "source": "astrbot", "astrbot_provider_id": "p1",
+        }})
+        with self.assertRaises(AIClientIncomplete):
+            await service.generate("写文章")
+
+
+class AnthropicPauseTurnTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pause_turn_text_is_not_delivered(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            return httpx.Response(200, json={
+                "content": [{"type": "text", "text": "暂停前的片段"}],
+                "stop_reason": "pause_turn",
+            })
+
+        client = AIClient(
+            base_url="https://example.com/v1",
+            api_key="test-key",
+            model="m",
+            api_format=API_FORMAT_ANTHROPIC_MESSAGES,
+        )
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        )
+        try:
+            with self.assertRaises(AIClientIncomplete):
+                await client.generate("生成")
+        finally:
+            await client.close()
+        self.assertEqual(calls["count"], 1)
+
+
+class InterfaceNotFoundTests(unittest.TestCase):
+    def test_missing_retcode_with_interface_not_found(self):
+        class ActionFailed(Exception):
+            def __init__(self):
+                self.result = {"msg": "failed", "wording": "接口不存在"}
+
+        self.assertTrue(is_unsupported_error(ActionFailed()))
+
+    def test_full_width_space_segments_stay_bounded(self):
+        text = "A" * 1800 + " " * 1800 + "B"
+        chunks = split_message(text, 1800)
+        self.assertTrue(chunks)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 1800)
+            self.assertNotEqual(chunk.strip(), "")
+        self.assertEqual(
+            "".join(chunks).replace(" ", ""), "A" * 1800 + "B"
+        )
+
+
+class PlatformListRevisionTests(unittest.TestCase):
+    def test_ascii_comma_list_is_parsed_completely(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform,
+        )
+
+        found = extract_launch_platform("首发平台：PC, PS4, iOS, Android。")
+        for name in ("PC", "PlayStation 4", "iOS", "Android"):
+            self.assertIn(name, found)
+
+    def test_macos_and_linux_enter_generation_comparison(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            platform_generations,
+        )
+
+        generations = platform_generations("macOS / Linux")
+        self.assertIn("macos", generations)
+        self.assertIn("linux", generations)
+
+    def test_material_with_ascii_commas_keeps_full_list(self):
+        message = build_final_message(
+            "原神",
+            "游戏当时发售平台：PC, PS4, iOS, Android\n正文首段。",
+            known_facts="《原神》首发平台：PC, PS4, iOS, Android。",
+        )
+        line = [
+            item for item in message.splitlines()
+            if item.startswith("游戏当时发售平台：")
+        ][0]
+        for name in ("PC", "PS4", "iOS", "Android"):
+            self.assertIn(name, line)
+
+    def test_macos_linux_survive_platform_normalization(self):
+        message = build_final_message(
+            "测试游戏",
+            "游戏当时发售平台：PC、macOS、Linux\n正文首段。",
+        )
+        line = [
+            item for item in message.splitlines()
+            if item.startswith("游戏当时发售平台：")
+        ][0]
+        self.assertIn("macOS", line)
+        self.assertIn("Linux", line)
+
+
+class InputFieldRevisionTests(unittest.TestCase):
+    def test_game_name_label_is_not_stripped_as_field(self):
+        from astrbot_plugin_onepercent_generator.prompt import (
+            parse_writing_request,
+        )
+
+        matched, game, _experience = parse_writing_request(
+            "小作文\n游戏名称：星露谷物语"
+        )
+        self.assertTrue(matched)
+        self.assertEqual(game, "星露谷物语")
+
+    def test_blank_time_does_not_swallow_experience(self):
+        from astrbot_plugin_onepercent_generator.prompt import (
+            parse_activity_fields, parse_writing_request,
+        )
+
+        text = (
+            "小作文\n游戏名称：星露谷物语\n玩游戏的时间：\n"
+            "经历：我玩了半小时"
+        )
+        self.assertEqual(parse_activity_fields(text), {})
+        matched, game, experience = parse_writing_request(text)
+        self.assertTrue(matched)
+        self.assertEqual(game, "星露谷物语")
+        self.assertEqual(experience, "我玩了半小时")
+
+    def test_fixed_line_with_extra_guidance_is_kept(self):
+        message = build_final_message(
+            "原神",
+            "这个需要加，省得新玩家不知道怎么换鱼饵。\n正文首段。",
+        )
+        self.assertIn("怎么换鱼饵", message)
+
+    def test_bracket_only_body_raises(self):
+        with self.assertRaises(EmptyArticleBody):
+            build_final_message("原神", "正文：「」『』【】")
+
+
+class ForwardWordingRevisionTests(unittest.TestCase):
+    def test_status_unknown_query_unsupported_is_not_degraded(self):
+        class ActionFailed(Exception):
+            def __init__(self):
+                self.result = {
+                    "wording": "发送状态未知，暂不支持查询"
+                }
+
+        self.assertFalse(is_unsupported_error(ActionFailed()))
+
+    def test_forward_interface_missing_is_degraded(self):
+        class ActionFailed(Exception):
+            def __init__(self):
+                self.result = {"wording": "合并转发接口不存在"}
+
+        self.assertTrue(is_unsupported_error(ActionFailed()))
+
+
+class ConcreteExperienceRevisionTests(unittest.TestCase):
+    def test_location_action_is_not_thin(self):
+        from astrbot_plugin_onepercent_generator.prompt import (
+            is_thin_experience,
+        )
+
+        self.assertFalse(is_thin_experience("我在璃月爬山"))
+        prompt = build_main_prompt("原神", "", experience="我在璃月爬山")
+        self.assertIn("首段直接落到用户经历里的一个具体时刻", prompt)
+        self.assertNotIn("用户只给了时长或一句泛评", prompt)
+
+
+class SampleDetailRevisionTests(unittest.TestCase):
+    def _read(self, name):
+        path = PROJECT_DIR / "dist" / "SAMPLES-v0.5.0" / name
+        if not path.exists():
+            self.skipTest("成稿样本不在发行包内，需在工作树 dist 下复验")
+        return path.read_text(encoding="utf-8")
+
+    def test_genshin_sample_has_no_weather_forecast_claim(self):
+        self.assertNotIn("天气预报", self._read("01-with-experience.md"))
+
+    def test_thin_sample_has_no_unbounded_height_claim(self):
+        self.assertNotIn("任何高度", self._read("03-thin-material.md"))
 
 
 if __name__ == "__main__":

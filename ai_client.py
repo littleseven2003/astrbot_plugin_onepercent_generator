@@ -901,6 +901,13 @@ class AIClient:
                             "Anthropic Messages 以工具调用结束，不是最终正文",
                             "❌ AI 服务未返回有效内容，请稍后重试",
                         )
+                    if candidate == "pause_turn":
+                        # 服务端暂停（如内置工具未完成），暂停前的文本
+                        # 不是最终成稿，不能投递。
+                        raise AIClientIncomplete(
+                            "Anthropic Messages stop_reason=pause_turn",
+                            "❌ AI 回答未完成，请稍后重试",
+                        )
                     if candidate in {"max_tokens", "model_context_window_exceeded"}:
                         finish_reason = "length" if candidate == "max_tokens" else candidate
                         truncated = True

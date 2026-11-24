@@ -7,6 +7,7 @@
 """
 
 import logging
+import re
 
 logger = logging.getLogger("astrbot")
 
@@ -14,15 +15,33 @@ FORWARD_PLATFORMS = {"aiocqhttp"}
 MESSAGE_CHUNK_LIMIT = 1800
 MISSING_IMAGE_TEXT = "配图暂不可用"
 FORWARD_SENDER_NAME = "小作文生成器"
-# 只有协议端明确返回“动作不存在/不支持”时才降级；网络错误即使文本里
-# 带这些词也不能当明确拒绝，避免重复补发全文。
+# 只有协议端明确表示“合并转发接口不存在/不支持”时才降级；泛化的
+# “暂不支持查询”或网络错误不能触发补发，避免重复投递。
 UNSUPPORTED_MARKERS = (
     "not supported",
     "unsupported",
     "不支持",
+    "不存在",
+    "未找到",
     "unknown action",
     "api not found",
     "action not found",
+    "接口不存在",
+    "接口未找到",
+    "接口不支持",
+    "动作不存在",
+)
+FORWARD_MARKERS = (
+    "合并转发",
+    "转发",
+    "forward",
+    "send_group_forward_msg",
+    "send_private_forward_msg",
+)
+_UNSUPPORTED_INTERFACE_RE = re.compile(
+    r"(?:接口|api|action)[ \t]*(?:不存在|未找到|不支持|"
+    r"not\s+found|not\s+supported|unsupported)",
+    re.IGNORECASE,
 )
 # OneBot 常见“接口不存在/参数不受支持”的返回码（NapCat、go-cqhttp）。
 UNSUPPORTED_RETCODES = frozenset({100, 1400, 1404})
@@ -132,8 +151,18 @@ def is_unsupported_error(exc: Exception) -> bool:
         return False
     if _retcode_of(exc) in UNSUPPORTED_RETCODES:
         return True
-    message = _action_message(exc).lower()
-    return any(marker.lower() in message for marker in UNSUPPORTED_MARKERS)
+    message = _action_message(exc)
+    lowered = message.lower()
+    # 明确指向接口/动作不存在或不支持。
+    if _UNSUPPORTED_INTERFACE_RE.search(lowered):
+        return True
+    # 必须同时提到“合并转发/转发”和不支持类词，单独的“暂不支持查询”
+    # 不能当作转发接口被拒。
+    has_forward = any(marker in lowered for marker in FORWARD_MARKERS)
+    has_unsupported = any(
+        marker.lower() in lowered for marker in UNSUPPORTED_MARKERS
+    )
+    return has_forward and has_unsupported
 
 
 async def send_forward(event, nodes) -> None:
@@ -172,7 +201,16 @@ def split_message(text: str, limit: int = MESSAGE_CHUNK_LIMIT) -> list[str]:
                 merged[-1] += "\n"
             continue
         merged.append(chunk)
-    return merged
+    # 压缩空白可能让换行追加到恰好满额的一段：再做一次硬切，保证
+    # 每段不超过 limit，并丢掉硬切产生的纯空白段。
+    bounded: list[str] = []
+    for chunk in merged:
+        while len(chunk) > limit:
+            bounded.append(chunk[:limit])
+            chunk = chunk[limit:]
+        if chunk.strip():
+            bounded.append(chunk)
+    return bounded
 
 
 def fallback_segments(

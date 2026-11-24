@@ -17,6 +17,13 @@ from urllib.parse import urlparse
 
 import httpx
 
+try:  # 真实宿主异常；测试替身环境允许缺失。
+    from astrbot.core.exceptions import EmptyModelOutputError
+except Exception:  # pragma: no cover - 仅无宿主环境
+    class EmptyModelOutputError(Exception):
+        """AstrBot 无可用模型输出（兼容替身）。"""
+
+
 from .ai_client import (
     AIClient,
     AIClientAPIError,
@@ -227,8 +234,32 @@ def _item_attr(item, name):
     return _raw_attr(item, name)
 
 
+def _enum_reason(value) -> str:
+    """把 SDK 枚举/字符串终止原因归一为大写名称。"""
+    if value is None:
+        return ""
+    name = getattr(value, "name", None) or str(value)
+    return str(name).rsplit(".", 1)[-1].strip().upper()
+
+
 def _astrbot_raw_finish_reason(raw) -> str:
-    """从 AstrBot 原始响应提取终止原因（Chat/Anthropic/Responses）。"""
+    """从 AstrBot 原始响应提取终止原因（Chat/Anthropic/Responses/Gemini）。"""
+    candidates = _raw_attr(raw, "candidates")
+    if isinstance(candidates, (list, tuple)) and candidates:
+        candidate = candidates[0]
+        reason = _item_attr(candidate, "finish_reason")
+        name = _enum_reason(reason)
+        if name == "MAX_TOKENS":
+            return "length"
+        if name in {
+            "SAFETY", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST",
+            "IMAGE_SAFETY", "RECITATION",
+        }:
+            return "content_filter"
+        if name in {"STOP", "FINISH_REASON_UNSPECIFIED"}:
+            return "stop"
+        if name:
+            return name.lower()
     choices = _raw_attr(raw, "choices")
     if isinstance(choices, (list, tuple)) and choices:
         reason = _item_attr(choices[0], "finish_reason")
@@ -246,6 +277,20 @@ def _astrbot_raw_finish_reason(raw) -> str:
     status = _raw_attr(raw, "status")
     if isinstance(status, str):
         return status.strip().lower()
+    return ""
+
+
+def _astrbot_output_child_state(raw) -> str:
+    """Responses 父响应 completed 时，检查 output 子项是否明确未完成。"""
+    output = _raw_attr(raw, "output")
+    if not isinstance(output, (list, tuple)):
+        return ""
+    for item in output:
+        status = _raw_attr(item, "status")
+        if isinstance(status, str):
+            candidate = status.strip().lower()
+            if candidate in {"incomplete", "failed", "cancelled", "canceled"}:
+                return candidate
     return ""
 
 
@@ -459,6 +504,12 @@ class ModelService:
             response = await self.context.llm_generate(**kwargs)
         except AIClientError:
             raise
+        except EmptyModelOutputError as exc:
+            # 宿主已确认没有可用输出：与空正文同一条重试契约。
+            raise AIClientEmptyResponse(
+                "AstrBot 模型未返回可用输出",
+                "❌ AstrBot 模型未返回有效内容",
+            ) from exc
         except asyncio.TimeoutError as exc:
             raise AIClientTimeout(
                 "AstrBot 模型调用超时",
@@ -493,6 +544,12 @@ class ModelService:
             raise AIClientRefusal(
                 "AstrBot 模型返回明确拒答",
                 "❌ AstrBot 模型拒绝了本次请求，请调整输入后重试",
+            )
+        child_state = _astrbot_output_child_state(raw)
+        if child_state:
+            raise AIClientIncomplete(
+                f"AstrBot 响应子项未完成（{child_state}）",
+                "❌ AI 回答未完成，请稍后重试",
             )
         finish_reason = _astrbot_raw_finish_reason(raw)
         truncated = finish_reason in {"length", "max_tokens", "incomplete"}
