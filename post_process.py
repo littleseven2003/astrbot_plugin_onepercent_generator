@@ -434,17 +434,18 @@ def normalize_platform_value(value: str) -> str:
     text = re.sub(r"\s+", " ", str(value or "")).strip(" 。；;,，")
     if not text:
         return ""
-    text = _fold_xbox_series_slash(_strip_platform_notes(text))
-    segments = [
-        item.strip()
-        for item in re.split(r"[/、,，;；]+", text)
-        if item.strip()
-    ]
+    text = _fold_xbox_series_slash(text)
+    segments = _split_platform_tokens(text)
     if not segments:
         return text
     out: list[str] = []
     seen: set[str] = set()
     for segment in segments:
+        segment, note = _classify_parenthetical(segment)
+        if note in {"negated", "later"}:
+            continue
+        if not segment:
+            continue
         matched = []
         for display, generation, aliases in _PLATFORM_DISPLAY:
             if any(re.search(alias, segment, re.IGNORECASE) for alias in aliases):
@@ -468,7 +469,7 @@ def normalize_platform_value(value: str) -> str:
         if len(candidate) > FIELD_MAX_CHARS["发售平台"]:
             break
         result = candidate
-    return result or text
+    return result
 
 
 def limit_field_value(canonical: str, value: str) -> str:
@@ -698,13 +699,60 @@ def _is_platform_token(token: str) -> bool:
     return residue.lower() in {"", "x|s", "版", "版本", "平台"}
 
 
-def _strip_platform_notes(text: str) -> str:
-    """去掉平台列表里的括号说明。
+_PLATFORM_PAREN_RE = re.compile(r"[（(]([^（）()]*)[）)]")
+# 括号注记里明确写了移植目标（「随后移植到 PS5」）时，前一个平台本身
+# 仍是首发；只有「后续移植」「次年推出」「并非首发」这类才否定它。
+_PLATFORM_PORT_TARGET_RE = re.compile(
+    r"移植(?:到|至|去)|登陆(?:到|至)|上线(?:到|至)"
+)
+_PLATFORM_LATER_NOTE_RE = re.compile(
+    r"随后|之后|后来|后续|次年|翌年|于\s*(?:19|20)\d{2}|"
+    r"推出|发售|上市|发行|上线|移植|登陆"
+)
 
-    「PC、PS4（随后移植到 PS5）」里的括号只是移植注记，PS4 仍是首发
-    平台；全角与半角括号都按注记处理，避免注记里的平台名混入列表。
+
+def _split_platform_tokens(text: str) -> list[str]:
+    """按逗号/顿号/斜杠切分平台列表，括号内的分隔符不参与切分。"""
+    tokens: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for char in str(text or ""):
+        if char in "（(":
+            depth += 1
+        elif char in "）)":
+            depth = max(0, depth - 1)
+        if char in ",，、/;；" and depth == 0:
+            item = "".join(current).strip()
+            if item:
+                tokens.append(item)
+            current = []
+            continue
+        current.append(char)
+    item = "".join(current).strip()
+    if item:
+        tokens.append(item)
+    return tokens
+
+
+def _classify_parenthetical(token: str) -> tuple[str, str]:
+    """去掉括号注记并返回其语义。
+
+    语义：`annotation` 普通注记（如「（Steam）」）；`port_target` 前一个
+    平台后续移植到别处（本身仍是首发）；`later` 该平台本身后续推出或移植；
+    `negated` 该平台被否定。空字符串表示没有括号注记。
     """
-    return re.sub(r"[（(][^（）()]*[）)]", " ", str(text or ""))
+    notes = _PLATFORM_PAREN_RE.findall(token)
+    if not notes:
+        return token, ""
+    note_text = " ".join(notes)
+    stripped = _PLATFORM_PAREN_RE.sub(" ", token).strip()
+    if _CLAUSE_NEGATION_RE.search(note_text):
+        return stripped, "negated"
+    if _PLATFORM_PORT_TARGET_RE.search(note_text):
+        return stripped, "port_target"
+    if _PLATFORM_LATER_NOTE_RE.search(note_text):
+        return stripped, "later"
+    return stripped, "annotation"
 
 
 def _fold_xbox_series_slash(text: str) -> str:
@@ -724,16 +772,17 @@ def _platforms_in_list(text: str) -> list[str]:
     分句（「PS5 版于次年推出」）都不属于首发列表；同句内的「PC、PS4
     并于次年移植」只取标记前的平台。
     """
-    text = _fold_xbox_series_slash(_strip_platform_notes(text))
-    tokens = [
-        item.strip()
-        for item in re.split(r"[,，、/]+", str(text or ""))
-        if item.strip()
-    ]
+    text = _fold_xbox_series_slash(text)
+    tokens = _split_platform_tokens(text)
     found: list[tuple[str, str]] = []
     seen: set[str] = set()
     for index, token in enumerate(tokens):
         token = re.sub(r"^(?:以及|和|及|与)[ \t]*", "", token)
+        token, note = _classify_parenthetical(token)
+        if note in {"negated", "later"}:
+            break
+        if not token:
+            break
         stop_after = False
         break_match = _LAUNCH_CLAUSE_BREAK_RE.search(token)
         if break_match:
@@ -763,7 +812,7 @@ def _platforms_in_list(text: str) -> list[str]:
             if generation not in seen:
                 seen.add(generation)
                 found.append((generation, display))
-        if stop_after:
+        if stop_after or note == "port_target":
             break
     return [display for _generation, display in found]
 
