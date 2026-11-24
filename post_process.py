@@ -630,9 +630,13 @@ _LAUNCH_PLATFORM_PATTERNS = (
     re.compile(r"首发平台[ \t]*(?:仅为|为|是|仅|包括|包含|[:：])?[ \t]*([^\n。；;]+)"),
     re.compile(r"首发于[ \t]*([^\n。；;]+)"),
 )
-# 首发短语只修饰紧挨着的平台或连续平台列表：遇到后续动作/移植/换年就结束。
-_LAUNCH_FOLLOW_UP_RE = re.compile(
-    r"(?:并|且|随后|之后|后来|同时|又|再|次年|翌年|于\s*(?:19|20)\d{2})"
+# 首发短语只修饰紧挨着的平台或连续平台列表：遇到否定、后续动作/移植/
+# 换年就结束。分句标记既可能是「并于次年移植」这种同句补充，也可能是
+# 「PS5 版于次年推出」这种独立的后续发布分句。
+_LAUNCH_CLAUSE_BREAK_RE = re.compile(
+    r"(?:并|且|随后|之后|后来|同时|又|再|次年|翌年|版于|移植|登陆|"
+    r"于\s*(?:19|20)\d{2}|发售|上市|推出|发行|上线|"
+    r"不包括|不包含|不含|并非|而非|没有|不是)"
 )
 # 否定说法的平台不是首发依据：「首发平台不包括 PS5」不能当 PS5。
 _PLATFORM_NEGATION_RE = re.compile(r"^\s*(?:不|非|未|没有|并非|不含)")
@@ -655,8 +659,45 @@ def platform_generations(value: str) -> set[str]:
     return generations
 
 
+def _token_platform_spans(token: str) -> list[tuple[int, str, str]]:
+    """返回 token 内按出现位置排序的（位置, 代际, 展示名）。"""
+    matches: list[tuple[int, str, str]] = []
+    for display, generation, aliases in _PLATFORM_DISPLAY:
+        positions = [
+            match.start()
+            for alias in aliases
+            if (match := re.search(alias, token, re.IGNORECASE))
+        ]
+        if positions:
+            matches.append((min(positions), generation, display))
+    matches.sort(key=lambda item: item[0])
+    return matches
+
+
+def _is_platform_token(token: str) -> bool:
+    """token 是否只由平台名与连接词组成。
+
+    「PS5 版于次年推出」「不包括 PS5」这类带说明或否定的 token 不是
+    首发平台，必须整段丢弃，不能把其中的平台名当首发依据。
+    """
+    if not _token_platform_spans(token):
+        return False
+    residue = token
+    for _display, _generation, aliases in _PLATFORM_DISPLAY:
+        for alias in aliases:
+            residue = re.sub(alias, " ", residue, flags=re.IGNORECASE)
+    residue = re.sub(r"[\s,，、/()（）]+", "", residue)
+    residue = re.sub(r"^(?:以及|和|及|与)+|(?:以及|和|及|与)+$", "", residue)
+    return residue.lower() in {"", "x|s", "版", "版本", "平台"}
+
+
 def _platforms_in_list(text: str) -> list[str]:
-    """按完整 token 解析平台列表；遇到第一段非平台说明就停止。"""
+    """按完整 token 解析平台列表；遇到否定或后续发布分句就停止。
+
+    逗号切分后逐个 token 判定：否定分句（「不包括 PS5」）与后续发布
+    分句（「PS5 版于次年推出」）都不属于首发列表；同句内的「PC 并于
+    次年移植」只取标记前的平台。
+    """
     tokens = [
         item.strip()
         for item in re.split(r"[,，、/]+", str(text or ""))
@@ -664,27 +705,30 @@ def _platforms_in_list(text: str) -> list[str]:
     ]
     found: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for token in tokens:
+    for index, token in enumerate(tokens):
         token = re.sub(r"^(?:以及|和|及|与)[ \t]*", "", token)
-        matches: list[tuple[int, str, str]] = []
-        for display, generation, aliases in _PLATFORM_DISPLAY:
-            positions = [
-                match.start()
-                for alias in aliases
-                if (match := re.search(alias, token, re.IGNORECASE))
-            ]
-            if positions:
-                matches.append((min(positions), generation, display))
-        if not matches:
+        stop_after = False
+        break_match = _LAUNCH_CLAUSE_BREAK_RE.search(token)
+        if break_match:
+            # 逗号之后的 token 若本身是后续发布/否定分句，整段都不算；
+            # 首个 token 只截掉分句标记之后的说明。
+            if index > 0:
+                break
+            token = token[: break_match.start()].strip()
+            if not token:
+                break
+            stop_after = True
+        if not _is_platform_token(token):
             # 已经读到平台后遇到正文说明（如「游戏于次年发售」）就停止，
             # 不能继续吞掉后文里的平台名。
             break
         # 同一 token 里按出现顺序保留平台（PS4 以及 PS5）。
-        matches.sort(key=lambda item: item[0])
-        for _position, generation, display in matches:
+        for _position, generation, display in _token_platform_spans(token):
             if generation not in seen:
                 seen.add(generation)
                 found.append((generation, display))
+        if stop_after:
+            break
     return [display for _generation, display in found]
 
 
@@ -701,7 +745,6 @@ def extract_launch_platform(facts: str) -> str:
             # 「不包括 / 不含 / 非」是排除说法，不能当首发依据，继续找正例。
             if _PLATFORM_NEGATION_RE.match(candidate):
                 continue
-            candidate = _LAUNCH_FOLLOW_UP_RE.split(candidate)[0]
             found = _platforms_in_list(candidate)
             if found:
                 return " / ".join(found)

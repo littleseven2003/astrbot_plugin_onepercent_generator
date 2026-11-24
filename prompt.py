@@ -483,6 +483,19 @@ def is_thin_experience(experience: str) -> bool:
 
 
 
+def _prompt_mode(experience: str, has_material: bool) -> str:
+    """整份 Prompt 共用的写作模式：开头、结构、写作要求必须同源。
+
+    有具体经历时，无论有没有搜索素材，都从用户经历里的具体动作切入；
+    只有「无经历」「经历偏少」才按素材与时长分支。
+    """
+    if not experience:
+        return "material" if has_material else "objective"
+    if is_thin_experience(experience):
+        return "thin_material" if has_material else "thin"
+    return "experience"
+
+
 def build_main_prompt(
     game_name: str,
     search_summary: str,
@@ -531,15 +544,30 @@ def build_main_prompt(
             "节奏与适合人群；不写具体的第一人称事件、地点、人物或日期。"
         )
 
-    thin = bool(experience) and is_thin_experience(experience)
-    if thin:
+    mode = _prompt_mode(experience, has_material)
+    if mode == "experience":
+        structure_mid = (
+            "2. 正文首段按上面的开头规则落到用户经历里的具体时刻、动作"
+            "或取舍，不写游戏简介\n"
+            "3. 中段写当时怎么想、为什么换做法，或围绕用户经历补写与该"
+            "游戏背景一致的动作和感受\n"
+            "4. 结尾停在具体感受或一件小事上，不写总结升华"
+        )
+    elif mode == "thin_material":
         structure_mid = (
             "2. 正文首段按上面的开头规则从一般化动作或取舍进入，"
             "不写具体地点和人物，不写游戏简介\n"
             "3. 中段写这类玩家可能遇到的取舍或一般化感受\n"
             "4. 结尾停在具体判断或感受上，不写总结升华"
         )
-    elif has_material:
+    elif mode == "thin":
+        structure_mid = (
+            "2. 正文首段按上面的开头规则围绕用户给出的时长或感受进入，"
+            "不补写具体事件、地点或人物，不写游戏简介\n"
+            "3. 中段写这类玩家可能遇到的取舍或一般化感受\n"
+            "4. 结尾停在具体判断或感受上，不写总结升华"
+        )
+    elif mode == "material":
         structure_mid = (
             "2. 正文首段按上面的开头规则进入一个具体动作、失误或取舍，"
             "不写游戏简介\n"
@@ -558,7 +586,34 @@ def build_main_prompt(
 {structure_mid}
 5. 正文 4-6 段自然段，不用小标题、编号或“游戏介绍/故事感想”这类标签"""
 
-    if thin:
+    if mode == "experience":
+        requirement_intro = (
+            "- 读起来像真人发帖：有具体的时间、地点、动作、犹豫或取舍，"
+            "少用总结句和升华句"
+        )
+        requirement_first = (
+            "- 正文第一段直接落到用户经历里的具体时刻、动作或取舍，不写"
+            "“这款游戏是……”“作为一款……”"
+        )
+        requirement_mid = (
+            "- 后面写当时怎么想、为什么换了做法、最后留下什么感受；可以"
+            "围绕用户经历补写符合玩法与背景的第一人称场景，但不能改写、"
+            "替换或删掉用户已经给出的事实"
+        )
+        if not has_material:
+            requirement_mid = (
+                "- 后面写当时怎么想、为什么换了做法、最后留下什么感受；只能"
+                "围绕用户已经给出的经历补写动作和感受，不新增用户没提过的"
+                "具体事件、地点或人物"
+            )
+        requirement_genre = (
+            "- 故事必须符合该游戏的类型与背景：恐怖写压迫与资源取舍，"
+            "硬核射击写战术与失误代价，休闲经营写节奏与日常；不能出现类型矛盾"
+        )
+        requirement_improvise = (
+            "- 演绎只补场景、动作和感受，不新增游戏机制、数值、剧情、版本或销量"
+        )
+    elif mode == "thin_material":
         requirement_intro = (
             "- 读起来像真人随笔：允许一般化的动作和感受，不写具体地点、"
             "人物或强烈情绪，少用总结句和升华句"
@@ -578,7 +633,27 @@ def build_main_prompt(
         requirement_improvise = (
             "- 只写一般化动作和感受，不新增游戏机制、数值、剧情、版本或销量"
         )
-    elif has_material:
+    elif mode == "thin":
+        requirement_intro = (
+            "- 读起来像真人随笔：围绕用户给出的时长或感受写，允许一般化"
+            "的动作和感受，不写具体地点、人物或强烈情绪"
+        )
+        requirement_first = (
+            "- 正文第一段围绕用户给出的时长或感受进入，不补写具体事件、"
+            "地点或人物，也不写“这款游戏是……”“作为一款……”"
+        )
+        requirement_mid = (
+            "- 中段写这类玩家可能遇到的取舍或一般化感受；不要补出用户"
+            "没提过的具体事件"
+        )
+        requirement_genre = (
+            "- 所有判断必须符合该游戏的类型与常识；不能出现类型矛盾，"
+            "也不编造可核查的机制、数值或剧情"
+        )
+        requirement_improvise = (
+            "- 只写一般化动作和感受，不新增游戏机制、数值、剧情、版本或销量"
+        )
+    elif mode == "material":
         requirement_intro = (
             "- 读起来像真人发帖：有具体的时间、地点、动作、犹豫或取舍，"
             "少用总结句和升华句"

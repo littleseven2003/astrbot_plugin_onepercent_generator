@@ -67,6 +67,8 @@ REFUSAL_PREFIXES = (
     "很抱歉，我无法",
     "很抱歉，我不能",
     "我无法协助",
+    "无法为这条消息生成",
+    "无法生成这条消息",
     "i'm sorry, but i can't",
     "i am sorry, but i can't",
     "i cannot assist",

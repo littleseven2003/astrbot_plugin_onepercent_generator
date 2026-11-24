@@ -1499,5 +1499,153 @@ class SampleDetailRevisionTests(unittest.TestCase):
         self.assertNotIn("任何高度", self._read("03-thin-material.md"))
 
 
+class HostResponsesRefusalRevisionTests(unittest.IsolatedAsyncioTestCase):
+    """AstrBot Responses Provider 的结构化拒答不能进入正文。"""
+
+    def _service(self, response):
+        class Context:
+            def get_all_providers(self):
+                return [FakeProvider()]
+
+            async def llm_generate(self, **kwargs):
+                return response
+
+        return ModelService(Context(), {"ai_config": {
+            "source": "astrbot", "astrbot_provider_id": "p1",
+        }})
+
+    async def test_real_sdk_refusal_content_block_is_not_body(self):
+        try:
+            from openai.types.responses import Response
+            from openai.types.responses.response_output_message import (
+                ResponseOutputMessage,
+            )
+            from openai.types.responses.response_output_refusal import (
+                ResponseOutputRefusal,
+            )
+        except Exception:
+            self.skipTest("当前环境无 OpenAI Responses SDK")
+        raw = Response(
+            id="resp_refusal", created_at=0, model="gpt-test",
+            object="response", status="completed",
+            parallel_tool_calls=True, tool_choice="auto", tools=[],
+            output=[ResponseOutputMessage(
+                id="msg_refusal", type="message", role="assistant",
+                status="completed",
+                content=[ResponseOutputRefusal(
+                    type="refusal", refusal="无法为这条消息生成文章。",
+                )],
+            )],
+        )
+        response = SimpleNamespace(
+            role="assistant",
+            completion_text="无法为这条消息生成文章。",
+            tools_call_name=[],
+            tools_call_args=[],
+            usage=None,
+            raw_completion=raw,
+        )
+        with self.assertRaises(AIClientRefusal):
+            await self._service(response).generate("写文章")
+
+    async def test_output_refusal_item_is_not_body(self):
+        raw = SimpleNamespace(
+            status="completed",
+            output=[SimpleNamespace(
+                type="refusal", refusal="无法协助这条请求。",
+            )],
+            output_text="无法协助这条请求。",
+        )
+        response = SimpleNamespace(
+            role="assistant",
+            completion_text="无法协助这条请求。",
+            tools_call_name=[],
+            tools_call_args=[],
+            usage=None,
+            raw_completion=raw,
+        )
+        with self.assertRaises(AIClientRefusal):
+            await self._service(response).generate("写文章")
+
+    async def test_refusal_text_without_raw_response_is_not_body(self):
+        response = SimpleNamespace(
+            role="assistant",
+            completion_text="无法为这条消息生成文章。",
+            tools_call_name=[],
+            tools_call_args=[],
+            usage=None,
+            raw_completion=None,
+        )
+        with self.assertRaises(AIClientRefusal):
+            await self._service(response).generate("写文章")
+
+
+class UnknownDeliveryPrecedenceTests(unittest.TestCase):
+    def _failed(self, **result):
+        class ActionFailed(Exception):
+            def __init__(self):
+                self.result = result
+
+        return ActionFailed()
+
+    def test_forward_unknown_status_is_not_degraded(self):
+        exc = self._failed(wording="合并转发发送状态未知，暂不支持查询")
+        self.assertFalse(is_unsupported_error(exc))
+
+    def test_unknown_status_with_missing_retcode_is_not_degraded(self):
+        exc = self._failed(msg="failed", wording="发送状态未知，无法确认是否送达")
+        self.assertFalse(is_unsupported_error(exc))
+
+    def test_explicit_interface_missing_still_degrades(self):
+        self.assertTrue(
+            is_unsupported_error(self._failed(wording="合并转发接口不存在"))
+        )
+
+
+class LaunchClauseBoundaryRevisionTests(unittest.TestCase):
+    def test_negated_platform_is_not_launch_platform(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform,
+        )
+
+        self.assertEqual(
+            extract_launch_platform("首发平台为 PC，不包括 PS5。"), "PC"
+        )
+
+    def test_later_port_is_not_launch_platform(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform,
+        )
+
+        self.assertEqual(
+            extract_launch_platform("首发平台为 PC，PS5 版于次年推出。"), "PC"
+        )
+
+    def test_same_sentence_follow_up_keeps_launch_platform(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            extract_launch_platform,
+        )
+
+        self.assertEqual(
+            extract_launch_platform("首发于 PC 并于次年移植到 PS5。"), "PC"
+        )
+
+
+class ConcreteExperienceWithoutMaterialTests(unittest.TestCase):
+    def test_whole_prompt_uses_one_opening_branch(self):
+        prompt = build_main_prompt("原神", "", experience="我在璃月爬山")
+        self.assertIn("首段直接落到用户经历里的一个具体时刻", prompt)
+        self.assertIn(
+            "正文首段按上面的开头规则落到用户经历里的具体时刻", prompt
+        )
+        self.assertIn(
+            "正文第一段直接落到用户经历里的具体时刻", prompt
+        )
+        # 同一份 Prompt 不能又要求从适合人群/一般化判断进入。
+        self.assertNotIn("从适合人群或一般化选择进入", prompt)
+        self.assertNotIn("从一般化的选择或判断进入", prompt)
+        self.assertNotIn("正文第一段直接进入一个一般化的选择或判断", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

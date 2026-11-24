@@ -45,6 +45,13 @@ _UNSUPPORTED_INTERFACE_RE = re.compile(
 )
 # OneBot 常见“接口不存在/参数不受支持”的返回码（NapCat、go-cqhttp）。
 UNSUPPORTED_RETCODES = frozenset({100, 1400, 1404})
+# 协议端明确表示“发送状态未知/无法查询”时，结果不确定，任何情况下都
+# 不能补发全文；这个判断优先于“不支持查询”里的“不支持”字样。
+UNKNOWN_DELIVERY_RE = re.compile(
+    r"(?:发送|投递|转发|合并转发)?(?:的)?(?:状态|结果)\s*"
+    r"(?:未知|不明|不确定|无法确认|不能确认)"
+    r"|(?:暂|尚|还)不支持查询|无法查询|查询不到|查询失败"
+)
 
 
 def split_title_and_post(final_message: str) -> tuple[str, str]:
@@ -149,9 +156,13 @@ def is_unsupported_error(exc: Exception) -> bool:
         return getattr(exc, "status_code", 0) in {404, 405, 501}
     if name != "ActionFailed":
         return False
+    message = _action_message(exc)
+    # 投递结果明确未知时必须先排除：即使同时出现“不支持查询”之类的
+    # 字样，也不能当接口被拒而补发全文。
+    if UNKNOWN_DELIVERY_RE.search(message):
+        return False
     if _retcode_of(exc) in UNSUPPORTED_RETCODES:
         return True
-    message = _action_message(exc)
     lowered = message.lower()
     # 明确指向接口/动作不存在或不支持。
     if _UNSUPPORTED_INTERFACE_RE.search(lowered):

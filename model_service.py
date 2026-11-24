@@ -309,6 +309,16 @@ def _astrbot_raw_refusal(raw) -> bool:
     content = _raw_attr(raw, "content")
     if _has_block_type(content, "refusal"):
         return True
+    # Responses API 的拒答位于 output 子项：既可能是独立的 refusal 项，
+    # 也可能是 message 项里的 refusal 内容块。必须在取 output_text 之前
+    # 判定，否则拒答会被当成正文。
+    output = _raw_attr(raw, "output")
+    if isinstance(output, (list, tuple)):
+        for item in output:
+            if _raw_attr(item, "refusal"):
+                return True
+            if _has_block_type(_raw_attr(item, "content"), "refusal"):
+                return True
     return False
 
 
