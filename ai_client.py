@@ -6,6 +6,8 @@ AI API 调用模块
 import asyncio
 import logging
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import httpx
 
@@ -72,6 +74,15 @@ REFUSAL_PREFIXES = (
     "i'm unable to",
 )
 
+# 额度耗尽与限流共用 429，但额度耗尽重试没有意义。
+QUOTA_ERROR_CODES = frozenset({
+    "insufficient_quota",
+    "billing_hard_limit_reached",
+    "quota_exceeded",
+    "insufficient_balance",
+    "billing_not_active",
+})
+
 KNOWN_ERROR_CODES = frozenset({
     "invalid_request_error",
     "authentication_error",
@@ -109,9 +120,13 @@ class AIClientTimeout(AIClientError):
 class AIClientAPIError(AIClientError):
     """API 返回错误"""
 
-    def __init__(self, message: str, user_message: str = "", status: int | None = None):
+    def __init__(
+        self, message: str, user_message: str = "",
+        status: int | None = None, error_code: str = "",
+    ):
         super().__init__(message, user_message)
         self.status = status
+        self.error_code = error_code
 
 
 class AIClientIncomplete(AIClientError):
@@ -140,6 +155,9 @@ def is_retryable_error(exc: Exception) -> bool:
     if isinstance(exc, AIClientTimeout):
         return True
     if isinstance(exc, AIClientAPIError):
+        if str(getattr(exc, "error_code", "") or "").strip().lower() in QUOTA_ERROR_CODES:
+            # 额度耗尽与限流都可能是 429，但前者不能重试。
+            return False
         if exc.status is None:
             # 连接失败、连接被重置等传输错误，可重试一次。
             return True
@@ -264,6 +282,26 @@ class AIClient:
         return False
 
     @staticmethod
+    def _has_tool_use_block(blocks) -> bool:
+        """Anthropic 内容里是否有工具调用块（调用前的文本不是成稿）。"""
+        if not isinstance(blocks, list):
+            return False
+        for block in blocks:
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                return True
+        return False
+
+    @staticmethod
+    def _has_tool_output_item(data: dict) -> bool:
+        """Responses 输出里是否有工具调用/函数调用项。"""
+        for item in data.get("output") or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") in {"function_call", "tool_call", "tool_use"}:
+                return True
+        return False
+
+    @staticmethod
     def _text_from_blocks(blocks) -> str:
         """拼接最终文本块；推理、工具调用等非正文块一律忽略。"""
         if isinstance(blocks, str):
@@ -310,14 +348,15 @@ class AIClient:
                     "Chat Completions 返回拒答块",
                     "❌ AI 拒绝了本次请求，请调整输入后重试",
                 )
+            # 带工具调用的响应不是最终成稿：调用前可能有引导文本，也
+            # 不能把这段文本当正文交付。
+            if message.get("tool_calls"):
+                raise AIClientEmptyResponse(
+                    "Chat Completions 返回工具调用，不是最终正文",
+                    "❌ AI 服务未返回有效内容，请稍后重试",
+                )
             content = self._text_from_blocks(message.get("content"))
             if not content.strip():
-                # 只有工具调用片段时不是成稿：按空正文处理，最多重试一次。
-                if message.get("tool_calls"):
-                    raise AIClientEmptyResponse(
-                        "Chat Completions 只返回工具调用片段",
-                        "❌ AI 服务未返回有效内容，请稍后重试",
-                    )
                 raise ValueError("Chat Completions 响应正文为空")
             return content
 
@@ -326,6 +365,11 @@ class AIClient:
                 raise AIClientRefusal(
                     "Anthropic Messages 返回拒答块",
                     "❌ AI 拒绝了本次请求，请调整输入后重试",
+                )
+            if self._has_tool_use_block(data.get("content")):
+                raise AIClientEmptyResponse(
+                    "Anthropic Messages 返回 tool_use，不是最终正文",
+                    "❌ AI 服务未返回有效内容，请稍后重试",
                 )
             text_parts = []
             for item in data.get("content") or []:
@@ -339,6 +383,29 @@ class AIClient:
                 raise ValueError("Anthropic Messages 响应中没有可用文本")
             return content
 
+        # 工具调用项与拒答项必须先判定：即使同时存在 output_text，
+        # 也不能把工具调用前的文本当成最终正文。
+        if self._has_tool_output_item(data):
+            raise AIClientEmptyResponse(
+                "Responses API 返回工具调用，不是最终正文",
+                "❌ AI 服务未返回有效内容，请稍后重试",
+            )
+        for item in data.get("output") or []:
+            if isinstance(item, dict) and item.get("type") == "refusal":
+                raise AIClientRefusal(
+                    "Responses API 返回拒答项",
+                    "❌ AI 拒绝了本次请求，请调整输入后重试",
+                )
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "message"
+                and self._has_refusal_block(item.get("content"))
+            ):
+                raise AIClientRefusal(
+                    "Responses API 返回拒答块",
+                    "❌ AI 拒绝了本次请求，请调整输入后重试",
+                )
+
         # 部分兼容服务会直接返回 SDK 风格的 output_text。
         output_text = data.get("output_text")
         if isinstance(output_text, str) and output_text.strip():
@@ -348,18 +415,8 @@ class AIClient:
         for item in data.get("output") or []:
             if not isinstance(item, dict):
                 continue
-            if item.get("type") == "refusal":
-                raise AIClientRefusal(
-                    "Responses API 返回拒答项",
-                    "❌ AI 拒绝了本次请求，请调整输入后重试",
-                )
             if item.get("type") != "message":
                 continue
-            if self._has_refusal_block(item.get("content")):
-                raise AIClientRefusal(
-                    "Responses API 返回拒答块",
-                    "❌ AI 拒绝了本次请求，请调整输入后重试",
-                )
             text = self._text_from_blocks(item.get("content"))
             if text.strip():
                 text_parts.append(text)
@@ -466,6 +523,13 @@ class AIClient:
             return
 
         if status == "completed":
+            # 顶层 completed 不能掩盖子项的明确 incomplete/failed；同时
+            # 显式的 error / incomplete_details 仍然优先。
+            if data.get("error"):
+                self._raise_response_failed(data)
+            if self._has_incomplete_details(data):
+                self._raise_response_incomplete(data)
+            self._check_message_item_statuses(data)
             return
         if status == "incomplete":
             self._raise_response_incomplete(data)
@@ -617,6 +681,28 @@ class AIClient:
             temperature=0.3,
             max_tokens=300,
         )
+
+    @staticmethod
+    def _parse_retry_after(value) -> float | None:
+        """解析 Retry-After：秒数或 HTTP 日期（IMF-fixdate）。"""
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            return max(0.0, float(text))
+        except (TypeError, ValueError):
+            pass
+        try:
+            moment = parsedate_to_datetime(text)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if moment is None:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return max(0.0, (moment - datetime.now(timezone.utc)).total_seconds())
 
     def _retry_wait_seconds(self, exc: Exception, deadline: float) -> float | None:
         """重试前等待：完整遵守 Retry-After，并给下一次调用留出预算。
@@ -793,10 +879,12 @@ class AIClient:
                             "❌ AI 回答因内容安全过滤而中断，请调整输入后重试",
                             status=400,
                         )
-                    if candidate in {
-                        "stop", "length", "content_filter",
-                        "tool_calls", "function_call",
-                    }:
+                    if candidate in {"tool_calls", "function_call"}:
+                        raise AIClientEmptyResponse(
+                            "Chat Completions 以工具调用结束，不是最终正文",
+                            "❌ AI 服务未返回有效内容，请稍后重试",
+                        )
+                    if candidate in {"stop", "length", "content_filter"}:
                         finish_reason = candidate
                         truncated = candidate == "length"
             elif self.api_format == API_FORMAT_ANTHROPIC_MESSAGES:
@@ -807,6 +895,11 @@ class AIClient:
                         raise AIClientRefusal(
                             "Anthropic Messages 明确拒答",
                             "❌ AI 拒绝了本次请求，请调整输入后重试",
+                        )
+                    if candidate == "tool_use":
+                        raise AIClientEmptyResponse(
+                            "Anthropic Messages 以工具调用结束，不是最终正文",
+                            "❌ AI 服务未返回有效内容，请稍后重试",
                         )
                     if candidate in {"max_tokens", "model_context_window_exceeded"}:
                         finish_reason = "length" if candidate == "max_tokens" else candidate
@@ -868,8 +961,29 @@ class AIClient:
                 f"({self.api_format}) @ {self.base_url}"
             )
             logger.error(f"[小作文生成器] {msg}")
+            # 只读取结构化错误码白名单，不回显上游错误文本。
+            error_code = ""
+            try:
+                payload = e.response.json()
+            except Exception:
+                payload = None
+            if isinstance(payload, dict):
+                candidates = []
+                error_body = payload.get("error")
+                if isinstance(error_body, dict):
+                    candidates.extend([error_body.get("code"), error_body.get("type")])
+                candidates.extend([payload.get("code"), payload.get("type")])
+                for raw in candidates:
+                    if not isinstance(raw, str):
+                        continue
+                    candidate = raw.strip().lower()
+                    if candidate in QUOTA_ERROR_CODES:
+                        error_code = candidate
+                        break
             detail = ""
-            if status == 401:
+            if error_code:
+                detail = "额度已用尽，请检查账户余额或配额"
+            elif status == 401:
                 detail = "API Key 无效，请检查配置"
             elif status == 403:
                 detail = "API 访问被拒绝，请检查 API Key 权限"
@@ -883,13 +997,11 @@ class AIClient:
                 msg,
                 f"❌ AI 调用失败：{detail}",
                 status=status,
+                error_code=error_code,
             )
             raw_retry_after = e.response.headers.get("Retry-After")
             if raw_retry_after is not None:
-                try:
-                    error.retry_after = float(str(raw_retry_after).strip())
-                except (TypeError, ValueError):
-                    error.retry_after = None
+                error.retry_after = self._parse_retry_after(raw_retry_after)
             raise error
 
         except AIClientError:

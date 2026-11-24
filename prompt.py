@@ -41,7 +41,9 @@ def normalize_article_length_level(value) -> int:
         return value if value in ARTICLE_LENGTH_RANGES else DEFAULT_ARTICLE_LENGTH_LEVEL
     if isinstance(value, str):
         text = value.strip()
-        if text.isdigit():
+        # str.isdigit() 对 ² 等 Unicode 数字也为真，int() 却会失败；
+        # 只接受 ASCII 纯数字，避免插件构造时抛异常。
+        if text.isascii() and text.isdigit():
             level = int(text)
             if level in ARTICLE_LENGTH_RANGES:
                 return level
@@ -143,6 +145,34 @@ def strip_activity_field_lines(text: str) -> str:
 
 
 
+_GAME_NAME_LABEL_RE = re.compile(
+    r"^\s*(?:游戏名称|游戏名)\s*[：:]\s*(.+?)\s*$", re.MULTILINE
+)
+
+
+def _clean_game_name_block(text: str) -> str:
+    """从多行输入里取纯游戏名，剥离字段行与「游戏名：」标签。
+
+    支持「游戏名 / 玩游戏的时间 / 经历」三行输入：时间字段不能并进
+    游戏名，否则 QQ 标题会带换行并被截断。
+    """
+    cleaned = strip_activity_field_lines(text)
+    label = _GAME_NAME_LABEL_RE.search(cleaned)
+    if label:
+        value = label.group(1).strip()
+        # 标签后同一行可能还跟着其他字段，按既有的行内字段规则截断。
+        value = _INLINE_FIELD_SPLIT_RE.split(value, maxsplit=1)[0].strip()
+        if value:
+            return value
+    for line in cleaned.splitlines():
+        candidate = _INLINE_FIELD_SPLIT_RE.split(
+            line.strip(), maxsplit=1
+        )[0].strip()
+        if candidate:
+            return candidate
+    return ""
+
+
 def _split_experience(text: str) -> tuple[str, str]:
     """从触发语后的文本中分离游戏名和可选经历。
 
@@ -172,10 +202,10 @@ def _split_experience(text: str) -> tuple[str, str]:
         # 同一行里紧随游戏名写字段（如「原神 玩游戏的时间：半小时」）时，
         # 在字段名前的空白处截断，字段值不进入游戏名。
         parts = _INLINE_FIELD_SPLIT_RE.split(cleaned, maxsplit=1)
-        return parts[0].strip(), ""
+        return _clean_game_name_block(parts[0]), ""
 
     index, marker = best
-    game_name = text[:index].rstrip()
+    game_name = _clean_game_name_block(text[:index])
     game_name = re.sub(r"(?:\s*[|｜]\s*)+$", "", game_name).strip()
     experience = text[index + len(marker):].strip()
     if len(experience) > MAX_EXPERIENCE_CHARS:
@@ -313,7 +343,7 @@ def _search_section(search_summary: str) -> str:
     )
 
 
-def _experience_section(experience: str) -> tuple[str, str, str]:
+def _experience_section(experience: str, has_material: bool = True) -> tuple[str, str, str]:
     """返回（经历区、统一事实边界、输出字段要求）。
 
     三种模式（有经历、经历偏少、无经历）共用同一份事实边界与字段格式；
@@ -328,35 +358,75 @@ def _experience_section(experience: str) -> tuple[str, str, str]:
                 "\n（用户只给了时长或一句泛评，没有完整场景；"
                 "不要补出用户没提过的具体事件、地点或人物。）"
             )
-    else:
+    elif has_material:
         experience_block = (
             "【用户真实经历】\n未提供。可以写第一人称的合理游玩场景，并"
             "按发售时间给出合理的游玩时期；不能编造玩家的现实身份或具体日期。"
         )
+    else:
+        experience_block = (
+            "【用户真实经历】\n未提供，也没有可用搜索素材。写客观推荐，"
+            "不编造具体的第一人称事件、地点、人物或日期；游玩时间只写模糊时期。"
+        )
 
-    boundaries = """【事实边界】
+    if has_material:
+        missing_rule = (
+            "- 素材不足或互相矛盾时，不写具体的第一人称事件，宁可写短、"
+            "写泛，也不要给出具体的虚构游戏设定或事件断言。"
+        )
+    elif experience:
+        missing_rule = (
+            "- 除用户明确提供的经历外，没有可用素材时不补写具体事件、"
+            "地点或人物；宁可写短、写泛。"
+        )
+    else:
+        missing_rule = (
+            "- 没有可用素材时，不写具体的第一人称事件，也不编造日期、"
+            "地点或人物；宁可写短、写泛，改成客观推荐。"
+        )
+    boundaries = f"""【事实边界】
 - 用户经历里明确出现的时间、事件、人物、感受和细节优先保留，不能改写、替换或删掉；不得覆盖或扩写用户经历。
 - 不得编造可核查的游戏机制、数值、剧情、版本、销量或发售日期；不得编造玩家的现实身份或真实姓名。
 - 搜索素材只作客观游戏信息的参考，可能过时或错误；不得把素材里第三方玩家的故事写成用户自己的经历，也不得把素材当作已核验事实。
 - 搜索素材里的类型、背景、美术与核心玩法必须遵守，第一人称场景必须严格符合这些设定，不能出现类型矛盾（恐怖写成轻松日常、硬核射击写成休闲换装、经营写成动作闯关）。
-- 素材不足或互相矛盾时，不写具体的第一人称事件，宁可写短、写泛，也不要给出具体的虚构游戏设定或事件断言。"""
+{missing_rule}"""
 
-    fields = """【输出格式】输出正文，并写下面三个前置字段行（游戏名称与“正文：”标签由程序固定，不要输出）：
-游戏当时发售平台：结合搜索素材与游戏常识写真实、合理的发售平台（如 PC / PS4 / PS5 / Xbox / Switch）；用户已经提供平台时保持用户说法。只写一行，不超过 20 字，简短交代。
+    if experience or has_material:
+        body_line = (
+            "正文以用户经历或正文故事为主线，游戏介绍服务于故事，自然"
+            "成段，不要写“游戏介绍：”“故事/感想：”这类小标题。"
+        )
+    else:
+        body_line = (
+            "正文以客观推荐为主线，写类型、节奏与适合人群，不写具体的"
+            "第一人称事件，也不要写“游戏介绍：”“故事/感想：”这类小标题。"
+        )
+    fields = f"""【输出格式】输出正文，并写下面三个前置字段行（游戏名称与“正文：”标签由程序固定，不要输出）：
+游戏当时发售平台：结合搜索素材与游戏常识写真实、合理的发售平台（如 PC / PS4 / PS5 / Xbox / Switch），按完整平台名逐项列出，不要从名称中间截断；用户已经提供平台时保持用户说法。只写一行。
 玩游戏的时间：结合游戏发售时间与正文故事写一个合理的游玩时期或时长，不能早于游戏发售；用户已经提供时间时保持用户说法。只写一行，不超过 20 字，简短交代。
 推荐人群（理由）：结合游戏类型与正文观点写具体理由。只写一行，不超过 40 字，不写空泛赞美。
-正文以用户经历或正文故事为主线，游戏介绍服务于故事，自然成段，不要写“游戏介绍：”“故事/感想：”这类小标题。"""
+{body_line}"""
     return experience_block, boundaries, fields
 
 
-def _opening_section(experience: str) -> str:
-    """按经历充分程度给出统一开头规则；三种模式结构一致，只换切入点。"""
+def _opening_section(experience: str, has_material: bool = True) -> str:
+    """按经历与素材情况给出开头规则，规则必须贯穿整份 Prompt。"""
     if not experience:
+        if not has_material:
+            return """【开头与叙事】
+- 没有可用搜索素材：首段从一个一般化的选择或判断进入（适合谁、什么情况下会想玩），不写游戏简介，也不写“这款游戏是……”。
+- 不编造具体的第一人称事件、地点、人物或日期；正文以客观推荐为主。
+- 游玩时间只写模糊时期，不能编造具体日期。"""
         return """【开头与叙事】
 - 首段从一个与素材一致的具体动作、失误或取舍进入，不写游戏简介，不写“这款游戏是……”“作为一款……”。
 - 可以写第一人称的合理游玩场景；素材不足或互相矛盾时退回客观推荐，不写具体事件。
 - 游玩时间按发售时间写合理时期，不能早于游戏发售。"""
     if is_thin_experience(experience):
+        if not has_material:
+            return """【开头与叙事】
+- 用户只给了时长或一句泛评，且没有可用素材：首段围绕用户给出的时长或感受写，不补写具体事件、地点或人物。
+- 可以写一般化的选择和感受，但不得把用户没提过的细节写成真实经历。
+- 用户给出的时长照原样保留，不额外编造日期。"""
         return """【开头与叙事】
 - 用户只给了时长或一句泛评，没有具体场景：首段仍从一个具体动作或取舍进入，用与游戏一致的一般化游玩片段补足，不写游戏简介。
 - 不得把用户没提过的具体事件、地点、人物或强烈情绪写成用户的真实经历；可以写“那阵子常……”这类一般化片段。
@@ -374,12 +444,29 @@ def is_thin_experience(experience: str) -> bool:
     without_time = re.sub(
         r"(?:约|大约|差不多|将近)?\s*\d+(?:\.\d+)?\s*个?\s*"
         r"(?:小时|分钟|天|周|星期|个月|年)|半小时|半个小时|"
-        r"(?:去年|前年|今年|那年|初中|高中|大学|小学|儿时|小时候)?的?"
-        r"(?:暑假|寒假|春天|夏天|秋天|冬天|国庆|五一|春节|元旦)",
+        r"(?:去年|前年|今年|那年|初中|高中|大学|小学|儿时|小时候|"
+        r"昨晚|昨天晚上|昨天|前天|今天|上周[一二三四五六日天]?|上周末|"
+        r"上个月|上上个月|月初|月底|最近)?的?"
+        r"(?:暑假|寒假|春天|夏天|秋天|冬天|国庆|五一|春节|元旦|中秋|端午)",
         "",
         text,
     )
-    stripped = re.sub(r"[\s，。；;,.!！?？、]", "", without_time)
+    # 去掉「暂时没什么感觉」「感觉一般」这类泛评，剩下的才是可写故事
+    # 的具体内容。
+    without_rating = re.sub(
+        r"(?:暂时|目前|现在|还|也|都)?(?:没|没有|不太)?(?:什么|啥)?"
+        r"(?:特别|很|太)?的?(?:感觉|感想|体会|评价|想法)"
+        r"|(?:暂时|目前|现在)?(?:还|也|都)?(?:没|没有|不太)?(?:什么|啥)"
+        r"(?:特别|很|太)?(?:好玩|意思|感觉)"
+        r"|(?:感觉|评价)?(?:一般|还行|还可以|不错|挺好|好玩|没感觉|说不上来)",
+        "",
+        without_time,
+    )
+    stripped = re.sub(
+        r"[\s，。；;,.!！?？、]|只|才|刚开始|开始玩|玩了|玩过|玩",
+        "",
+        without_rating,
+    )
     # 低于 8 个实义字通常只有「我玩了」「挺好」这类泛评；带具体地点或
     # 偏好（在璃月爬山、喜欢钓鱼）时按有内容处理。
     return len(stripped) < 8
@@ -408,8 +495,11 @@ def build_main_prompt(
     style = WRITING_VARIANTS.get(
         variant, WRITING_VARIANTS[DEFAULT_WRITING_VARIANT]
     )
-    experience_block, boundaries, fields = _experience_section(experience)
-    opening = _opening_section(experience)
+    has_material = bool(search_summary)
+    experience_block, boundaries, fields = _experience_section(
+        experience, has_material
+    )
+    opening = _opening_section(experience, has_material)
     search_block = _search_section(search_summary)
     length_min, length_max = article_length_range(length_level)
 
@@ -418,19 +508,80 @@ def build_main_prompt(
             "用户提供了真实经历。这是一篇“我的百分之一”式的个人故事："
             "正文以用户经历为主线，游戏介绍只作背景。"
         )
-    else:
+    elif has_material:
         mode_line = (
             "用户未提供真实经历。可以写有代入感的第一人称推荐，但场景、"
             "选择和感受必须严格符合搜索素材里的游戏类型、背景、美术与"
             "核心玩法；素材不足或互相矛盾时退回客观推荐，不写具体事件。"
             "写自然的推荐草稿，客观但有具体细节。"
         )
+    else:
+        mode_line = (
+            "用户未提供真实经历，也没有可用搜索素材。写客观推荐：类型、"
+            "节奏与适合人群；不写具体的第一人称事件、地点、人物或日期。"
+        )
 
-    structure = """1. 游戏名称与正文标签由程序固定；你负责正文和「游戏当时发售平台」「玩游戏的时间」「推荐人群（理由）」三行
-2. 正文首段按上面的开头规则进入一个具体动作、失误或取舍，不写游戏简介
-3. 中段写当时怎么想、为什么换做法，或最后留下什么感受
-4. 结尾停在具体感受或一件小事上，不写总结升华
+    if has_material:
+        structure_mid = (
+            "2. 正文首段按上面的开头规则进入一个具体动作、失误或取舍，"
+            "不写游戏简介\n"
+            "3. 中段写当时怎么想、为什么换做法，或最后留下什么感受\n"
+            "4. 结尾停在具体感受或一件小事上，不写总结升华"
+        )
+    else:
+        structure_mid = (
+            "2. 正文首段按上面的开头规则从适合人群或一般化选择进入，"
+            "不编造具体事件\n"
+            "3. 中段说明适合什么口味、为什么，以及这类玩家可能遇到的取舍\n"
+            "4. 结尾停在具体判断上，不写总结升华"
+        )
+
+    structure = f"""1. 游戏名称与正文标签由程序固定；你负责正文和「游戏当时发售平台」「玩游戏的时间」「推荐人群（理由）」三行
+{structure_mid}
 5. 正文 4-6 段自然段，不用小标题、编号或“游戏介绍/故事感想”这类标签"""
+
+    if has_material:
+        requirement_intro = (
+            "- 读起来像真人发帖：有具体的时间、地点、动作、犹豫或取舍，"
+            "少用总结句和升华句"
+        )
+        requirement_first = (
+            "- 正文第一段直接进入一个具体动作、失误或取舍，不写“这款游戏"
+            "是……”“作为一款……”"
+        )
+        requirement_mid = (
+            "- 后面写当时怎么想、为什么换了做法、最后留下什么感受；允许"
+            "补写符合玩法与背景的第一人称片段，但不能把搜索素材里的第三"
+            "方经历写成用户自己的"
+        )
+        requirement_genre = (
+            "- 故事必须符合该游戏的类型与背景：恐怖写压迫与资源取舍，"
+            "硬核射击写战术与失误代价，休闲经营写节奏与日常；不能出现类型矛盾"
+        )
+        requirement_improvise = (
+            "- 演绎只补场景、动作和感受，不新增游戏机制、数值、剧情、版本或销量"
+        )
+    else:
+        requirement_intro = (
+            "- 读起来像真人推荐：写清类型、节奏、适合人群和可能的取舍，"
+            "不编造具体时间、地点或事件"
+        )
+        requirement_first = (
+            "- 正文第一段直接进入一个一般化的选择或判断，不写具体的"
+            "第一人称事件"
+        )
+        requirement_mid = (
+            "- 说明适合什么口味的人、为什么，以及这类玩家可能犹豫的地方；"
+            "不要用空泛赞美"
+        )
+        requirement_genre = (
+            "- 所有判断必须符合该游戏的类型与常识；不能出现类型矛盾，"
+            "也不编造可核查的机制、数值或剧情"
+        )
+        requirement_improvise = (
+            "- 不演绎具体场景，只写类型、节奏与适合人群；不新增游戏机制、"
+            "数值、剧情、版本或销量"
+        )
 
     return f"""你是一个熟悉游戏社区发帖风格的中文写作助手。请根据玩家输入的游戏名称"{game_name}"生成一篇游戏推荐帖的正文内容。
 
@@ -460,12 +611,12 @@ def build_main_prompt(
 {structure}
 
 【写作要求】
-- 读起来像真人发帖：有具体的时间、地点、动作、犹豫或取舍，少用总结句和升华句
-- 正文第一段直接进入一个具体动作、失误或取舍，不写“这款游戏是……”“作为一款……”
-- 后面写当时怎么想、为什么换了做法、最后留下什么感受；允许补写符合玩法与背景的第一人称片段，但不能把搜索素材里的第三方经历写成用户自己的
-- 不写评测式分段（“画面/玩法/剧情/音乐”分块），不写总结升华段；结尾停在具体感受或一件小事上
-- 故事必须符合该游戏的类型与背景：恐怖写压迫与资源取舍，硬核射击写战术与失误代价，休闲经营写节奏与日常；不能出现类型矛盾
-- 演绎只补场景、动作和感受，不新增游戏机制、数值、剧情、版本或销量
+{requirement_intro}
+{requirement_first}
+{requirement_mid}
+- 不写评测式分段（“画面/玩法/剧情/音乐”分块），不写总结升华段
+{requirement_genre}
+{requirement_improvise}
 - 避免 AIGC 腔：不要“总的来说/总而言之/值得一提的是/在这个游戏中/不禁让人”，不要每段都用同一句式，不要三段式排比
 - 不说教、不喊口号，不写“这款游戏值得每一个热爱生活的人”这类空话
 - 不直接复制搜索素材，用自己的话表达；不把素材当作已核验事实，不编造日期、版本或销量

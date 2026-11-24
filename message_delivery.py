@@ -91,18 +91,26 @@ def supports_forward(event) -> bool:
 def _retcode_of(exc: Exception):
     try:
         return int(getattr(exc, "retcode"))
-    except (TypeError, ValueError, AttributeError):
+    except (TypeError, ValueError, AttributeError, KeyError):
         return None
 
 
 def _action_message(exc: Exception) -> str:
+    """收集协议端所有结构化说明，不因 msg=failed 掩盖 wording。"""
     result = getattr(exc, "result", None)
+    parts: list[str] = []
     if isinstance(result, dict):
-        for key in ("msg", "message", "wording"):
+        for key in ("msg", "message", "wording", "error"):
             value = result.get(key)
             if isinstance(value, str) and value:
-                return value
-    return ""
+                parts.append(value)
+        data = result.get("data")
+        if isinstance(data, dict):
+            for key in ("msg", "message", "wording"):
+                value = data.get(key)
+                if isinstance(value, str) and value:
+                    parts.append(value)
+    return " ".join(parts)
 
 
 def is_unsupported_error(exc: Exception) -> bool:
@@ -155,7 +163,16 @@ def split_message(text: str, limit: int = MESSAGE_CHUNK_LIMIT) -> list[str]:
                 end = newline + 1
         chunks.append(text[start:end])
         start = end
-    return chunks
+    # 宿主会丢弃纯空白分段：把超长空白段压成一个换行分隔，既不让
+    # 分段超长，也不产生只有空白的消息或把相邻段落粘在一起。
+    merged: list[str] = []
+    for chunk in chunks:
+        if not chunk.strip():
+            if merged and not merged[-1].endswith("\n"):
+                merged[-1] += "\n"
+            continue
+        merged.append(chunk)
+    return merged
 
 
 def fallback_segments(

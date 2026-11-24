@@ -33,7 +33,8 @@ PENDING_MARKERS = {
 BODY_FALLBACK = ""
 # 模型自动生成的三个前置字段允许的最大长度；用户显式提供的值不截断。
 FIELD_MAX_CHARS = {
-    "发售平台": 20,
+    # 平台按完整名称/缩写拼装后再限总长，绝不从名称中间截断。
+    "发售平台": 80,
     "游玩时间": 20,
     "推荐人群": 40,
 }
@@ -336,8 +337,10 @@ def strip_generated_title_and_game_name(text: str) -> str:
         flags=re.MULTILINE | re.IGNORECASE,
     )
     # 模型有时会复述活动说明后的固定括号行，拼装后会与程序模板重复。
+    # 只匹配固定说明行，不能误删正文里「这个需要加强的地方……」这类
+    # 正常表达。
     result = re.sub(
-        r'^.*(?:这个需要加|省得新玩家不知道).*$',
+        r"^\s*[（(]?\s*这个需要加\s*[，,]\s*省得新玩家不知道[^\n]*$",
         '',
         result,
         flags=re.MULTILINE,
@@ -407,12 +410,73 @@ def _is_placeholder(value: str) -> bool:
     )
 
 
+_PLATFORM_SHORT = {
+    "Nintendo Switch 2": "Switch 2",
+    "Nintendo Switch": "Switch",
+    "PlayStation 5": "PS5",
+    "PlayStation 4": "PS4",
+    "Xbox Series X|S": "Xbox Series X|S",
+    "Xbox One": "Xbox One",
+    "PC": "PC",
+    "iOS": "iOS",
+    "Android": "Android",
+}
+
+
+def normalize_platform_value(value: str) -> str:
+    """把模型写的平台列表归一为完整平台名/常用缩写并去重。
+
+    只处理模型自动生成的字段；用户显式填写的平台不经过这里。按逗号/
+    斜杠切片，每片识别已知平台并替换为缩写，未知平台保留完整名称，
+    因此不会出现 `Xbo` 这类从名称中间截断的结果。
+    """
+    text = re.sub(r"\s+", " ", str(value or "")).strip(" 。；;,，")
+    if not text:
+        return ""
+    segments = [
+        item.strip()
+        for item in re.split(r"[/、,，;；]+", text)
+        if item.strip()
+    ]
+    if not segments:
+        return text
+    out: list[str] = []
+    seen: set[str] = set()
+    for segment in segments:
+        matched = []
+        for display, generation, aliases in _PLATFORM_DISPLAY:
+            if any(re.search(alias, segment, re.IGNORECASE) for alias in aliases):
+                matched.append((generation, display))
+        if matched:
+            for generation, display in matched:
+                if generation in seen:
+                    continue
+                seen.add(generation)
+                out.append(_PLATFORM_SHORT.get(display, display))
+            continue
+        cleaned = segment.strip(" 。；;,，")
+        key = cleaned.lower()
+        if cleaned and key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    # 总长兜底：按完整 token 拼接，不切半个平台名。
+    result = ""
+    for item in out:
+        candidate = f"{result} / {item}" if result else item
+        if len(candidate) > FIELD_MAX_CHARS["发售平台"]:
+            break
+        result = candidate
+    return result or text
+
+
 def limit_field_value(canonical: str, value: str) -> str:
     """限制模型自动生成的前置字段长度，优先在句末/逗号处截断。
 
     只用于模型输出；用户显式填写的平台、时间、推荐人群不会经过这里。
     """
     text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if canonical == "发售平台":
+        return normalize_platform_value(text)
     limit = FIELD_MAX_CHARS.get(canonical)
     if not limit or len(text) <= limit:
         return text
@@ -688,9 +752,9 @@ def _resolve_platform(prefix: dict, explicit: str, facts: str) -> str:
         model_generations = platform_generations(model_value)
         # 素材明确首发平台时，模型写的代际必须落在素材范围内：素材只有
         # Switch 2 就不能放行 Switch，只有 Xbox One 就不能放行 Series。
-        if fact_generations and (
-            not model_generations or not model_generations <= fact_generations
-        ):
+        if fact_generations and model_generations != fact_generations:
+            # 素材明确给出首发平台时，模型列表必须与素材完全一致；
+            # 缺项、多项或代际错误都改用素材的完整列表。
             return fact_value
     return model_value
 
@@ -775,8 +839,8 @@ def build_final_message(
     content = "\n".join(lines)
     # 官方模板：正文标签与首段同一行，后续段落保留原有换行。
     body_text = data["body"].lstrip()
-    if not body_text.strip():
-        raise EmptyArticleBody("模型输出只有元信息，没有可用正文")
+    if not body_text.strip() or count_article_chars(body_text) <= 0:
+        raise EmptyArticleBody("模型输出只有元信息或标点，没有可用正文")
     content += "\n正文：" + body_text
     tail = []
     for label in OPTIONAL_TAIL_FIELDS:

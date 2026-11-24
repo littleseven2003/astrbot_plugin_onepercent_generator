@@ -467,7 +467,7 @@ class OnePercentGenerator(Star):
 
     async def _record_article_stats(
         self, request_id: str, umo: str, model: str, body_chars: int,
-        empty: bool = False,
+        length_level: int | None = None, empty: bool = False,
     ) -> None:
         """记录正文计数与档位，便于核对篇幅是否进入生成链路。"""
         try:
@@ -475,7 +475,10 @@ class OnePercentGenerator(Star):
                 "kind": "article",
                 "request_id": request_id,
                 "status": "empty" if empty else "success",
-                "length_level": self.article_length_level,
+                "length_level": (
+                    self.article_length_level
+                    if length_level is None else length_level
+                ),
                 "body_chars": int(body_chars),
                 "chat": self._chat_meta(umo) if umo else None,
                 "model": model,
@@ -585,6 +588,9 @@ class OnePercentGenerator(Star):
 
         is_admin = decision["is_admin"]
         identity_key = decision["identity_key"]
+        # 一次请求内固定使用发起生成时的档位：模型调用期间即使管理页
+        # 保存了新档位，旧请求的 Prompt、预算和正文统计也不能跟着变。
+        request_length_level = self.article_length_level
         # 活动可选尾注（许愿卡/游戏 ID/账号 ID/区服/系统）只在用户明确
         # 写出时使用，并从经历里移除，避免被写成故事细节。
         experience, optional_extras = parse_optional_extras(experience)
@@ -676,7 +682,7 @@ class OnePercentGenerator(Star):
             search_digest,
             experience=experience,
             variant=choose_writing_variant(random),
-            length_level=self.article_length_level,
+            length_level=request_length_level,
         )
 
         # 调用 AI 生成小作文
@@ -684,7 +690,7 @@ class OnePercentGenerator(Star):
             ai_result = await self._call_model(
                 "generate", prompt,
                 umo=self._get_umo(event),
-                max_tokens=article_output_tokens(self.article_length_level),
+                max_tokens=article_output_tokens(request_length_level),
                 request_id=request_id,
             )
         except AIClientError as e:
@@ -709,20 +715,22 @@ class OnePercentGenerator(Star):
         article = split_article(
             ai_result["content"], has_experience=bool(experience)
         )
-        if not article["body"].strip():
+        body_chars = count_article_chars(article["body"])
+        if not article["body"].strip() or body_chars <= 0:
             logger.warning(
-                "[小作文生成器] 模型只返回元信息，没有可用正文: request=%s",
-                request_id,
+                "[小作文生成器] 模型只返回元信息或标点，没有可用正文: "
+                "request=%s body_chars=%s",
+                request_id, body_chars,
             )
             await self._record_article_stats(
-                request_id, umo, "", 0, empty=True
+                request_id, umo, "", 0,
+                length_level=request_length_level, empty=True,
             )
             yield event.plain_result(
                 "❌ AI 未返回有效正文，请重试或调整输入"
             )
             event.stop_event()
             return
-        body_chars = count_article_chars(article["body"])
 
         # 后处理并返回可复制的小作文；不自动重试、不自动发布，也不在
         # 用户消息中追加缺失字段、长度不足或截断提示。
@@ -740,7 +748,8 @@ class OnePercentGenerator(Star):
             )
         except EmptyArticleBody:
             await self._record_article_stats(
-                request_id, umo, "", 0, empty=True
+                request_id, umo, "", 0,
+                length_level=request_length_level, empty=True,
             )
             yield event.plain_result(
                 "❌ AI 未返回有效正文，请重试或调整输入"
@@ -748,7 +757,8 @@ class OnePercentGenerator(Star):
             event.stop_event()
             return
         await self._record_article_stats(
-            request_id, umo, ai_result.get("model", ""), body_chars
+            request_id, umo, ai_result.get("model", ""), body_chars,
+            length_level=request_length_level,
         )
         title, post_text = split_title_and_post(final_message)
         platform_name = ""

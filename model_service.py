@@ -22,7 +22,9 @@ from .ai_client import (
     AIClientAPIError,
     AIClientEmptyResponse,
     AIClientError,
+    AIClientIncomplete,
     AIClientNotConfigured,
+    AIClientRefusal,
     AIClientTimeout,
     MAX_ATTEMPTS,
     MIN_ATTEMPT_SECONDS,
@@ -213,6 +215,81 @@ async def fetch_manual_models(
     return models
 
 
+def _raw_attr(raw, name):
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return raw.get(name)
+    return getattr(raw, name, None)
+
+
+def _item_attr(item, name):
+    return _raw_attr(item, name)
+
+
+def _astrbot_raw_finish_reason(raw) -> str:
+    """从 AstrBot 原始响应提取终止原因（Chat/Anthropic/Responses）。"""
+    choices = _raw_attr(raw, "choices")
+    if isinstance(choices, (list, tuple)) and choices:
+        reason = _item_attr(choices[0], "finish_reason")
+        if isinstance(reason, str):
+            return reason.strip().lower()
+    stop_reason = _raw_attr(raw, "stop_reason")
+    if isinstance(stop_reason, str):
+        candidate = stop_reason.strip().lower()
+        if candidate == "max_tokens":
+            return "length"
+        return candidate
+    incomplete = _raw_attr(raw, "incomplete_details")
+    if incomplete is not None:
+        return "incomplete"
+    status = _raw_attr(raw, "status")
+    if isinstance(status, str):
+        return status.strip().lower()
+    return ""
+
+
+def _astrbot_raw_refusal(raw) -> bool:
+    """原始响应是否带结构化拒答。"""
+    if _raw_attr(raw, "stop_reason") == "refusal":
+        return True
+    choices = _raw_attr(raw, "choices")
+    if isinstance(choices, (list, tuple)) and choices:
+        message = _item_attr(choices[0], "message")
+        if _raw_attr(message, "refusal"):
+            return True
+        content = _raw_attr(message, "content")
+        if _has_block_type(content, "refusal"):
+            return True
+    content = _raw_attr(raw, "content")
+    if _has_block_type(content, "refusal"):
+        return True
+    return False
+
+
+def _astrbot_raw_tool_call(raw) -> bool:
+    """原始响应或 LLMResponse 是否带工具调用。"""
+    choices = _raw_attr(raw, "choices")
+    if isinstance(choices, (list, tuple)) and choices:
+        message = _item_attr(choices[0], "message")
+        if _raw_attr(message, "tool_calls"):
+            return True
+    stop_reason = _raw_attr(raw, "stop_reason")
+    if isinstance(stop_reason, str) and stop_reason.strip().lower() == "tool_use":
+        return True
+    return _has_block_type(_raw_attr(raw, "content"), "tool_use")
+
+
+def _has_block_type(blocks, block_type: str) -> bool:
+    if isinstance(blocks, str) or not isinstance(blocks, (list, tuple)):
+        return False
+    for block in blocks:
+        candidate = _item_attr(block, "type")
+        if candidate == block_type:
+            return True
+    return False
+
+
 class ModelService:
     def __init__(self, context, config):
         self.context = context
@@ -393,7 +470,50 @@ class ModelService:
                 "❌ AstrBot 模型调用失败，请检查模型是否启用或稍后重试",
             ) from exc
 
+        raw = getattr(response, "raw_completion", None)
+        role = str(getattr(response, "role", "") or "").strip().lower()
+        if role == "err":
+            raise ModelServiceError(
+                "AstrBot 模型返回错误角色",
+                "❌ AstrBot 模型调用失败，请检查模型配置",
+            )
+        # 工具调用、拒答与终止状态必须先于正文判定：调用前的引导文本
+        # 不是最终成稿。
+        if (
+            role == "tool"
+            or getattr(response, "tools_call_name", None)
+            or getattr(response, "tools_call_args", None)
+            or _astrbot_raw_tool_call(raw)
+        ):
+            raise AIClientEmptyResponse(
+                "AstrBot 模型返回工具调用，不是最终正文",
+                "❌ AstrBot 模型未返回有效内容",
+            )
+        if _astrbot_raw_refusal(raw):
+            raise AIClientRefusal(
+                "AstrBot 模型返回明确拒答",
+                "❌ AstrBot 模型拒绝了本次请求，请调整输入后重试",
+            )
+        finish_reason = _astrbot_raw_finish_reason(raw)
+        truncated = finish_reason in {"length", "max_tokens", "incomplete"}
+        if finish_reason == "content_filter":
+            raise AIClientAPIError(
+                "AstrBot 模型响应被内容过滤",
+                "❌ AI 回答因内容安全过滤而中断，请调整输入后重试",
+                status=400,
+            )
+        if truncated:
+            raise AIClientIncomplete(
+                f"AstrBot 模型响应被截断（{finish_reason}）",
+                "❌ AI 回答达到最大输出长度而被截断，请重试或降低字数档位",
+            )
+
         content = str(getattr(response, "completion_text", "") or "")
+        if AIClient._looks_like_refusal(content):
+            raise AIClientRefusal(
+                "AstrBot 模型返回明确拒答文本",
+                "❌ AstrBot 模型拒绝了本次请求，请调整输入后重试",
+            )
         if not content.strip():
             # 首次空正文允许重试一次；由 generate() 统一控制尝试次数。
             raise AIClientEmptyResponse(

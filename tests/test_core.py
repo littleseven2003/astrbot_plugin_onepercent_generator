@@ -197,7 +197,7 @@ class PromptAndPostProcessTests(unittest.TestCase):
         )
         body = message.split("---", 1)[0]
 
-        self.assertIn("游戏当时发售平台：PC、iOS、Android", body)
+        self.assertIn("游戏当时发售平台：PC / iOS / Android", body)
         self.assertIn("玩游戏的时间：20 小时", body)
         self.assertNotIn("发布前提示", message)
 
@@ -964,7 +964,7 @@ class ActivityFormatTests(unittest.TestCase):
             (
                 "《塞尔达传说 王国之泪》首发平台仅 Nintendo Switch。",
                 "Nintendo Switch",
-                "Nintendo Switch",
+                "Switch",
             ),
         )
         for snippet, model_value, expected in cases:

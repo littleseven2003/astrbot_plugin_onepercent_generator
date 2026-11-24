@@ -22,6 +22,7 @@ from astrbot_plugin_onepercent_generator.ai_client import (  # noqa: E402
     AIClient,
     AIClientAPIError,
     AIClientEmptyResponse,
+    AIClientIncomplete,
     AIClientRefusal,
     AIClientTimeout,
 )
@@ -765,6 +766,459 @@ class VersionSyncTests(unittest.TestCase):
         metadata = (PROJECT_DIR / "metadata.yaml").read_text(encoding="utf-8")
         self.assertIn('"0.5.0"', main_source)
         self.assertIn("version: 0.5.0", metadata)
+
+
+class ProtocolFinalOutputTests(unittest.IsolatedAsyncioTestCase):
+    """正文必须是最终输出：工具调用、拒答和子项状态先于正文判定。"""
+
+    def _client(self, handler, api_format=API_FORMAT_CHAT_COMPLETIONS):
+        client = AIClient(
+            base_url="https://example.com/v1",
+            api_key="test-key",
+            model="m",
+            api_format=api_format,
+        )
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        )
+        return client
+
+    async def test_chat_preamble_before_tool_call_is_not_body(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            return httpx.Response(200, json={"choices": [{
+                "message": {
+                    "content": "我先查一下资料。",
+                    "tool_calls": [{"id": "1", "type": "function"}],
+                },
+                "finish_reason": "tool_calls",
+            }]})
+
+        client = self._client(handler)
+        try:
+            with self.assertRaises(AIClientEmptyResponse):
+                await client.generate("生成")
+        finally:
+            await client.close()
+        self.assertEqual(calls["count"], 2)
+
+    async def test_anthropic_text_before_tool_use_is_not_body(self):
+        async def handler(request):
+            return httpx.Response(200, json={
+                "content": [
+                    {"type": "text", "text": "我先查一下资料。"},
+                    {"type": "tool_use", "id": "t1", "name": "search", "input": {}},
+                ],
+                "stop_reason": "tool_use",
+            })
+
+        client = self._client(handler, API_FORMAT_ANTHROPIC_MESSAGES)
+        try:
+            with self.assertRaises(AIClientEmptyResponse):
+                await client.generate("生成")
+        finally:
+            await client.close()
+
+    async def test_responses_output_text_does_not_mask_refusal(self):
+        async def handler(request):
+            return httpx.Response(200, json={
+                "status": "completed",
+                "output_text": "这是调用前的文本",
+                "output": [{
+                    "type": "message",
+                    "status": "completed",
+                    "content": [{"type": "refusal", "refusal": "无法协助"}],
+                }],
+            })
+
+        client = self._client(handler, API_FORMAT_RESPONSES)
+        try:
+            with self.assertRaises(AIClientRefusal):
+                await client.generate("生成")
+        finally:
+            await client.close()
+
+    async def test_completed_top_level_does_not_mask_incomplete_item(self):
+        async def handler(request):
+            return httpx.Response(200, json={
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "status": "incomplete",
+                    "content": [{"type": "output_text", "text": "半截正文"}],
+                }],
+            })
+
+        client = self._client(handler, API_FORMAT_RESPONSES)
+        try:
+            with self.assertRaises(Exception) as ctx:
+                await client.generate("生成")
+        finally:
+            await client.close()
+        self.assertEqual(type(ctx.exception).__name__, "AIClientIncomplete")
+
+
+class QuotaAndRetryAfterTests(unittest.IsolatedAsyncioTestCase):
+    def _client(self, handler):
+        client = AIClient(
+            base_url="https://example.com/v1",
+            api_key="test-key",
+            model="m",
+        )
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        )
+        return client
+
+    async def test_insufficient_quota_is_not_retried(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            return httpx.Response(429, json={
+                "error": {"code": "insufficient_quota", "message": "quota"}
+            })
+
+        client = self._client(handler)
+        try:
+            with self.assertRaises(AIClientAPIError) as ctx:
+                await client.generate("生成")
+        finally:
+            await client.close()
+        self.assertEqual(calls["count"], 1)
+        self.assertIn("额度", ctx.exception.user_message)
+
+    async def test_http_date_retry_after_beyond_budget_does_not_retry(self):
+        from email.utils import format_datetime
+        from datetime import datetime, timedelta, timezone
+
+        calls = {"count": 0}
+        when = format_datetime(
+            datetime.now(timezone.utc) + timedelta(seconds=300),
+            usegmt=True,
+        )
+
+        async def handler(request):
+            calls["count"] += 1
+            return httpx.Response(
+                429, headers={"Retry-After": when},
+                json={"error": {"code": "rate_limit_error"}},
+            )
+
+        client = self._client(handler)
+        try:
+            with patch(
+                "astrbot_plugin_onepercent_generator.ai_client."
+                "TOTAL_DEADLINE_SECONDS", 180
+            ):
+                with self.assertRaises(AIClientAPIError):
+                    await client.generate("生成")
+        finally:
+            await client.close()
+        self.assertEqual(calls["count"], 1)
+
+    def test_retry_after_parser_supports_seconds_and_date(self):
+        from email.utils import format_datetime
+        from datetime import datetime, timedelta, timezone
+
+        self.assertEqual(AIClient._parse_retry_after("60"), 60)
+        when = format_datetime(
+            datetime.now(timezone.utc) + timedelta(seconds=120),
+            usegmt=True,
+        )
+        parsed = AIClient._parse_retry_after(when)
+        self.assertIsNotNone(parsed)
+        self.assertGreaterEqual(parsed, 100)
+        self.assertLessEqual(parsed, 125)
+        self.assertIsNone(AIClient._parse_retry_after("not-a-date"))
+
+
+class _RawResponse:
+    def __init__(self, **kwargs):
+        for key, value in kwargs.items():
+            setattr(self, key, value)
+
+
+class AstrBotResponseContractTests(unittest.IsolatedAsyncioTestCase):
+    def _service(self, response):
+        class Context:
+            def get_all_providers(self):
+                return [FakeProvider()]
+
+            async def llm_generate(self, **kwargs):
+                return response
+
+        return ModelService(Context(), {"ai_config": {
+            "source": "astrbot", "astrbot_provider_id": "p1",
+        }})
+
+    async def test_tool_call_text_is_not_body(self):
+        response = SimpleNamespace(
+            role="tool",
+            completion_text="我先查一下资料。",
+            tools_call_name=["search"],
+            tools_call_args=[{}],
+            usage=None,
+            raw_completion=None,
+        )
+        with self.assertRaises(AIClientEmptyResponse):
+            await self._service(response).generate("写文章")
+
+    async def test_raw_finish_reason_length_is_truncation(self):
+        raw = _RawResponse(choices=[_RawResponse(
+            finish_reason="length",
+            message=_RawResponse(content="半截正文", refusal=None, tool_calls=None),
+        )])
+        response = SimpleNamespace(
+            role="assistant",
+            completion_text="半截正文",
+            tools_call_name=[],
+            tools_call_args=[],
+            usage=None,
+            raw_completion=raw,
+        )
+        with self.assertRaises(AIClientIncomplete):
+            await self._service(response).generate("写文章")
+
+    async def test_raw_refusal_is_not_body(self):
+        raw = _RawResponse(choices=[_RawResponse(
+            finish_reason="stop",
+            message=_RawResponse(content="", refusal="无法协助", tool_calls=None),
+        )])
+        response = SimpleNamespace(
+            role="assistant",
+            completion_text="无法协助",
+            tools_call_name=[],
+            tools_call_args=[],
+            usage=None,
+            raw_completion=raw,
+        )
+        with self.assertRaises(AIClientRefusal):
+            await self._service(response).generate("写文章")
+
+
+class BodyAndPlatformBoundaryTests(unittest.TestCase):
+    def test_punctuation_only_body_raises(self):
+        with self.assertRaises(EmptyArticleBody):
+            build_final_message("原神", "正文：……")
+
+    def test_full_platform_list_is_not_cut_mid_name(self):
+        message = build_final_message(
+            "艾尔登法环",
+            "游戏当时发售平台：PC / PS4 / PS5 / Xbox One / Xbox Series X|S\n"
+            "正文首段。",
+        )
+        line = [
+            item for item in message.splitlines()
+            if item.startswith("游戏当时发售平台：")
+        ][0]
+        self.assertIn("Xbox Series", line)
+        self.assertNotIn("Xbo\n", line)
+        self.assertIn("PC / PS4 / PS5", line)
+
+    def test_launch_fact_wins_over_truncated_model_list(self):
+        message = build_final_message(
+            "艾尔登法环",
+            "游戏当时发售平台：PC / PS4 / PS5 / Xbo\n正文首段。",
+            known_facts=(
+                "《艾尔登法环》首发平台：PC、PS4、PS5、Xbox One、"
+                "Xbox Series X|S。"
+            ),
+        )
+        line = [
+            item for item in message.splitlines()
+            if item.startswith("游戏当时发售平台：")
+        ][0]
+        self.assertIn("Xbox One", line)
+        self.assertIn("Xbox Series", line)
+        self.assertNotIn("Xbo\n", line)
+
+    def test_platform_normalization_deduplicates(self):
+        from astrbot_plugin_onepercent_generator.post_process import (
+            normalize_platform_value,
+        )
+
+        self.assertEqual(
+            normalize_platform_value("PlayStation 5 / PS5 / PC / PC"),
+            "PS5 / PC",
+        )
+
+
+class InputParsingRevisionTests(unittest.TestCase):
+    def test_three_line_input_keeps_game_name_clean(self):
+        from astrbot_plugin_onepercent_generator.prompt import (
+            parse_writing_request,
+        )
+
+        matched, game, experience = parse_writing_request(
+            "小作文\n游戏名：原神\n玩游戏的时间：昨晚\n"
+            "经历：我在璃月爬山。"
+        )
+        self.assertTrue(matched)
+        self.assertEqual(game, "原神")
+        self.assertIn("璃月", experience)
+
+    def test_field_line_after_game_name_is_stripped(self):
+        from astrbot_plugin_onepercent_generator.prompt import (
+            parse_writing_request,
+        )
+
+        matched, game, experience = parse_writing_request(
+            "小作文 原神\n玩游戏的时间：昨晚\n经历：我在璃月爬山。"
+        )
+        self.assertTrue(matched)
+        self.assertEqual(game, "原神")
+        self.assertIn("璃月", experience)
+
+    def test_normal_sentence_with_this_needs_improvement_is_kept(self):
+        message = build_final_message(
+            "原神",
+            "这个需要加强的地方是垂钓反馈，等鱼太久。\n正文首段。",
+        )
+        self.assertIn("这个需要加强的地方是垂钓反馈", message)
+
+
+class ActionFailedWordingTests(unittest.TestCase):
+    def test_wording_is_checked_when_msg_is_failed(self):
+        class ActionFailed(Exception):
+            def __init__(self, result):
+                self.result = result
+
+            @property
+            def retcode(self):
+                return self.result.get("retcode")
+
+        exc = ActionFailed({"msg": "failed", "wording": "接口不支持"})
+        self.assertTrue(is_unsupported_error(exc))
+
+    def test_missing_retcode_does_not_crash(self):
+        class ActionFailed(Exception):
+            def __init__(self):
+                self.result = {"wording": "action not found"}
+
+        self.assertTrue(is_unsupported_error(ActionFailed()))
+
+    def test_plain_failed_message_is_not_degraded(self):
+        class ActionFailed(Exception):
+            def __init__(self):
+                self.result = {"msg": "failed"}
+
+        self.assertFalse(is_unsupported_error(ActionFailed()))
+
+
+class BlankChunkTests(unittest.TestCase):
+    def test_no_whitespace_only_chunks_and_visible_text_preserved(self):
+        text = "A" * 90 + "\n" * 2500 + "B" * 90
+        chunks = split_message(text, 100)
+        self.assertTrue(chunks)
+        for chunk in chunks:
+            self.assertNotEqual(chunk.strip(), "")
+            self.assertLessEqual(len(chunk), 100)
+        self.assertEqual(
+            "".join(chunks).replace("\n", ""),
+            text.replace("\n", ""),
+        )
+
+
+class LevelBoundaryTests(unittest.TestCase):
+    def test_superscript_two_is_invalid_and_does_not_crash(self):
+        self.assertEqual(normalize_article_length_level("²"), 1000)
+
+    def test_plugin_construction_with_superscript_two(self):
+        from tests.test_main_pipeline import FakeContext
+        from astrbot_plugin_onepercent_generator.main import (
+            OnePercentGenerator,
+        )
+
+        config = {
+            "ai_config": {},
+            "search_config": {"enabled": False},
+            "rate_limit": {},
+            "preset_games": ["原神"],
+            "whitelist_umos": [],
+            "article_length_level": "²",
+        }
+        plugin = OnePercentGenerator(FakeContext(), config)
+        self.assertEqual(plugin.article_length_level, 1000)
+
+
+class RequestLevelPinTests(unittest.IsolatedAsyncioTestCase):
+    async def test_level_is_pinned_for_whole_request(self):
+        from tests.test_main_pipeline import (
+            FakeAIClient, FakeEvent, make_plugin, search_result,
+        )
+
+        plugin = make_plugin(search_result())
+        plugin.article_length_level = 500
+        fake = FakeAIClient(generate_content="正文段落。")
+
+        async def capture_generate(prompt, max_tokens=None):
+            plugin.article_length_level = 2000
+            return await original_generate(prompt, max_tokens=max_tokens)
+
+        original_generate = fake.generate
+        fake.generate = capture_generate
+        plugin.ai_client = fake
+        event = FakeEvent("小作文 测试游戏")
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin.stats_store = StatsStore(Path(tmp) / "stats.json")
+            _ = [item async for item in plugin.on_message(event)]
+            events = await plugin.stats_store.events()
+        articles = [e for e in events if e.get("kind") == "article"]
+        self.assertEqual(len(articles), 1)
+        self.assertEqual(articles[0]["length_level"], 500)
+        self.assertIn("400-600", fake.prompts[0])
+        self.assertEqual(fake.max_tokens, [1360])
+
+
+class ThinExperienceRevisionTests(unittest.TestCase):
+    def test_last_night_half_hour_is_thin(self):
+        prompt = build_main_prompt(
+            "原神", "素材",
+            experience="我昨晚只玩了半个小时，暂时还没什么特别的感觉",
+            variant="warm",
+        )
+        self.assertIn("用户只给了时长或一句泛评", prompt)
+        self.assertIn("首段仍从一个具体动作或取舍进入", prompt)
+        self.assertNotIn("首段直接落到用户经历里的一个具体时刻", prompt)
+
+    def test_zero_material_prompt_has_no_concrete_opening_conflict(self):
+        prompt = build_main_prompt("未收录游戏", "", experience="")
+        self.assertIn("首段从一个一般化的选择或判断进入", prompt)
+        self.assertNotIn("首段从一个与素材一致的具体动作", prompt)
+        self.assertNotIn("正文第一段直接进入一个具体动作", prompt)
+        self.assertIn("不编造具体事件", prompt)
+
+
+class SampleFactTests(unittest.TestCase):
+    def _read(self, name):
+        path = PROJECT_DIR / "dist" / "SAMPLES-v0.5.0" / name
+        if not path.exists():
+            # 样本属于工作树证据，不随发行包分发；解包环境跳过，不误报。
+            self.skipTest("成稿样本不在发行包内，需在工作树 dist 下复验")
+        return path.read_text(encoding="utf-8")
+
+    def test_genshin_sample_launch_and_cold_direction(self):
+        text = self._read("01-with-experience.md")
+        self.assertIn("游戏当时发售平台：PC / PS4 / iOS / Android", text)
+        self.assertNotIn("游戏当时发售平台：PC / PS4 / PS5", text)
+        self.assertIn("寒冷值一格一格往上爬", text)
+
+    def test_thin_material_sample_has_no_concrete_first_person_event(self):
+        text = self._read("03-thin-material.md")
+        self.assertNotIn("第一次下矿", text)
+        self.assertNotIn("那次之后我", text)
+
+    def test_all_samples_use_pc_era_launch_platforms(self):
+        for name in (
+            "01-with-experience.md",
+            "02-game-only.md",
+            "03-thin-material.md",
+        ):
+            with self.subTest(name=name):
+                self.assertNotIn("游戏当时发售平台：PC / Switch", self._read(name))
 
 
 if __name__ == "__main__":

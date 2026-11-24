@@ -200,7 +200,7 @@ class WritingPromptTruthBoundaryTests(unittest.TestCase):
             self.assertNotIn("不虚构个人游玩经历", prompt)
         self.assertIn("恐怖写", horror)
         self.assertIn("硬核射击写战术与失误代价", shooter)
-        self.assertIn("素材不足或互相矛盾时，不写具体的第一人称事件", missing)
+        self.assertIn("没有可用素材时，不写具体的第一人称事件", missing)
         self.assertIn("未获取到可用资料", missing)
         self.assertIn("按游戏常识写合理、自然的平台、时期与推荐人群", missing)
 
