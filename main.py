@@ -29,7 +29,12 @@ from .message_delivery import (
     split_title_and_post,
     supports_forward,
 )
-from .post_process import build_final_message
+from .post_process import (
+    EmptyArticleBody,
+    build_final_message,
+    count_article_chars,
+    split_article,
+)
 from .prompt import (
     DEFAULT_ARTICLE_LENGTH_LEVEL,
     GAME_REQUIRED_MESSAGE,
@@ -58,7 +63,7 @@ from .search_service import (
     "littleseven2003",
     "百分之一小作文生成器",
     "在QQ聊天中通过关键词触发，自动生成符合TapTap《百分之一》活动格式的游戏推荐帖",
-    "0.4.0",
+    "0.5.0",
 )
 class OnePercentGenerator(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -88,7 +93,6 @@ class OnePercentGenerator(Star):
         self.preset_games = self.config.get("preset_games", [
             "原神", "星露谷物语", "艾尔登法环", "塞尔达传说：王国之泪", "博德之门3",
         ])
-        self.show_generation_stats = self.config.get("show_generation_stats", True)
         # 封面下载器可在测试中替换，避免真实网络请求。
         self.cover_fetcher = download_cover
         self.config_center_api = ConfigCenterAPI(self)
@@ -329,7 +333,9 @@ class OnePercentGenerator(Star):
 
     async def _record_model(
         self, method: str, umo: str, result=None, error=None,
-        duration_ms: int = 0,
+        duration_ms: int = 0, request_id: str = "", attempt=None,
+        max_attempts=None, error_category: str = "",
+        finish_reason: str = "", truncated: bool = False,
     ) -> None:
         kind = {
             "generate": "generate",
@@ -366,6 +372,9 @@ class OnePercentGenerator(Star):
                 "kind": "model",
                 "status": "failed" if failed else "success",
                 "model_kind": kind,
+                "request_id": request_id,
+                "attempt": attempt,
+                "max_attempts": max_attempts,
                 "chat": (
                     self._chat_meta(umo)
                     if umo or kind != "test" else None
@@ -375,10 +384,53 @@ class OnePercentGenerator(Star):
                 "token_usage": usage,
                 "token_available": token_available,
                 "duration_ms": int(duration_ms),
-                "error_category": type(error).__name__ if error else "",
+                "error_category": (
+                    error_category or (type(error).__name__ if error else "")
+                ),
+                "finish_reason": finish_reason,
+                "truncated": bool(truncated),
             })
         except Exception:
             logger.exception("[小作文生成器] 记录模型统计失败")
+
+    async def _record_model_attempt(
+        self, method: str, umo: str, payload: dict
+    ) -> None:
+        """尝试级统计：失败与成功都带同一个 request_id 落盘。"""
+        success = str(payload.get("status") or "") == "success"
+        usage = payload.get("token_usage") if success else None
+        available = bool(payload.get("token_available")) if success else False
+        if not isinstance(usage, dict):
+            usage = None
+        try:
+            await self.stats_store.record({
+                "kind": "model",
+                "status": "success" if success else "failed",
+                "model_kind": {
+                    "generate": "generate",
+                    "summarize_search": "summarize",
+                    "test_connection": "test",
+                }.get(method, method),
+                "request_id": str(payload.get("request_id") or ""),
+                "attempt": payload.get("attempt"),
+                "max_attempts": payload.get("max_attempts"),
+                "chat": self._chat_meta(umo) if umo else None,
+                "model_source": self.model_service.source,
+                "model": payload.get("model") or (
+                    self.model_service.provider_id
+                    if self.model_service.source == "astrbot"
+                    else self.model_service.cfg.get("model", "")
+                ),
+                "token_usage": usage,
+                "token_available": available and isinstance(usage, dict),
+                "duration_ms": int(payload.get("duration_ms") or 0),
+                "error_category": str(payload.get("error_category") or ""),
+                "will_retry": bool(payload.get("will_retry")),
+                "finish_reason": str(payload.get("finish_reason") or ""),
+                "truncated": bool(payload.get("truncated")),
+            })
+        except Exception:
+            logger.exception("[小作文生成器] 记录模型尝试统计失败")
 
     async def _record_search(
         self, search_result: dict, umo: str, request_id: str = ""
@@ -413,11 +465,33 @@ class OnePercentGenerator(Star):
             except Exception:
                 logger.exception("[小作文生成器] 记录搜索统计失败")
 
+    async def _record_article_stats(
+        self, request_id: str, umo: str, model: str, body_chars: int,
+        empty: bool = False,
+    ) -> None:
+        """记录正文计数与档位，便于核对篇幅是否进入生成链路。"""
+        try:
+            await self.stats_store.record({
+                "kind": "article",
+                "request_id": request_id,
+                "status": "empty" if empty else "success",
+                "length_level": self.article_length_level,
+                "body_chars": int(body_chars),
+                "chat": self._chat_meta(umo) if umo else None,
+                "model": model,
+            })
+        except Exception:
+            logger.exception("[小作文生成器] 记录正文统计失败")
+
     async def _call_model(
         self, method: str, *args, umo: str = "", max_tokens: int | None = None,
-        **kwargs,
+        request_id: str = "", **kwargs,
     ):
-        """调用统一模型层；兼容测试中注入的旧 FakeAIClient 签名。"""
+        """调用统一模型层；兼容测试中注入的旧 FakeAIClient 签名。
+
+        支持尝试级回调时，由模型层按每次尝试记录统计（失败与成功共用
+        request_id）；不支持回调的旧替身仍按一次调用记录最终结果。
+        """
         fn = getattr(self.ai_client, method)
         try:
             signature = inspect.signature(fn)
@@ -425,6 +499,8 @@ class OnePercentGenerator(Star):
             signature = None
         accepts_umo = False
         accepts_max_tokens = False
+        accepts_request_id = False
+        accepts_attempt = False
         if signature is not None:
             params = signature.parameters
             has_kwargs = any(
@@ -433,30 +509,37 @@ class OnePercentGenerator(Star):
             )
             accepts_umo = "umo" in params or has_kwargs
             accepts_max_tokens = "max_tokens" in params or has_kwargs
+            accepts_request_id = "request_id" in params or has_kwargs
+            accepts_attempt = "on_attempt" in params or has_kwargs
         started = time.monotonic()
         if max_tokens is not None and accepts_max_tokens:
             kwargs["max_tokens"] = max_tokens
+        if request_id and accepts_request_id:
+            kwargs["request_id"] = request_id
+        if accepts_attempt:
+            async def on_attempt(payload):
+                await self._record_model_attempt(method, umo, payload)
+
+            kwargs["on_attempt"] = on_attempt
         try:
             if accepts_umo:
                 result = await fn(*args, umo=umo, **kwargs)
             else:
                 result = await fn(*args, **kwargs)
-        except AIClientError as exc:
-            await self._record_model(
-                method, umo, error=exc,
-                duration_ms=int((time.monotonic() - started) * 1000),
-            )
-            raise
         except Exception as exc:
-            await self._record_model(
-                method, umo, error=exc,
-                duration_ms=int((time.monotonic() - started) * 1000),
-            )
+            if not accepts_attempt:
+                await self._record_model(
+                    method, umo, error=exc,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    request_id=request_id,
+                )
             raise
-        await self._record_model(
-            method, umo, result=result,
-            duration_ms=int((time.monotonic() - started) * 1000),
-        )
+        if not accepts_attempt:
+            await self._record_model(
+                method, umo, result=result,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                request_id=request_id,
+            )
         return result
 
     def _get_random_game(self) -> str:
@@ -602,6 +685,7 @@ class OnePercentGenerator(Star):
                 "generate", prompt,
                 umo=self._get_umo(event),
                 max_tokens=article_output_tokens(self.article_length_level),
+                request_id=request_id,
             )
         except AIClientError as e:
             logger.error(f"[小作文生成器] AI 调用失败: {e}")
@@ -621,18 +705,50 @@ class OnePercentGenerator(Star):
             event.stop_event()
             return
 
+        # 只有元信息、没有正文时按失败处理，不再用通用文案伪装成成品。
+        article = split_article(
+            ai_result["content"], has_experience=bool(experience)
+        )
+        if not article["body"].strip():
+            logger.warning(
+                "[小作文生成器] 模型只返回元信息，没有可用正文: request=%s",
+                request_id,
+            )
+            await self._record_article_stats(
+                request_id, umo, "", 0, empty=True
+            )
+            yield event.plain_result(
+                "❌ AI 未返回有效正文，请重试或调整输入"
+            )
+            event.stop_event()
+            return
+        body_chars = count_article_chars(article["body"])
+
         # 后处理并返回可复制的小作文；不自动重试、不自动发布，也不在
         # 用户消息中追加缺失字段、长度不足或截断提示。
         ai_content = ai_result["content"]
-        final_message = build_final_message(
-            game_name,
-            ai_content,
-            experience=experience,
-            extras=optional_extras,
-            explicit_fields=explicit_fields,
-            # 素材里的已知事实用于成文兜底：模型漏填平台时按素材写，
-            # 模型时间早于已知发售年时换成「发售后不久」。
-            known_facts=search_digest,
+        try:
+            final_message = build_final_message(
+                game_name,
+                ai_content,
+                experience=experience,
+                extras=optional_extras,
+                explicit_fields=explicit_fields,
+                # 素材里的已知事实用于成文兜底：模型漏填平台时按素材写，
+                # 模型时间早于已知发售年时换成「发售后不久」。
+                known_facts=search_digest,
+            )
+        except EmptyArticleBody:
+            await self._record_article_stats(
+                request_id, umo, "", 0, empty=True
+            )
+            yield event.plain_result(
+                "❌ AI 未返回有效正文，请重试或调整输入"
+            )
+            event.stop_event()
+            return
+        await self._record_article_stats(
+            request_id, umo, ai_result.get("model", ""), body_chars
         )
         title, post_text = split_title_and_post(final_message)
         platform_name = ""
@@ -646,61 +762,59 @@ class OnePercentGenerator(Star):
 
         # 生成信息固定七行：调用者、选定游戏、生成模型、Token消耗、
         # 搜索服务、搜索条目、限制窗口；详细诊断留在后台统计。
-        info_text = ""
-        if self.show_generation_stats:
-            sender_name = event.get_sender_name() or sender_id
-            game_mode = f"随机-{game_name}" if is_random else game_name
-            tokens = ai_result.get("token_usage") or {}
-            token_available = ai_result.get("token_available") is True
-            if token_available:
-                token_line = (
-                    f"Token消耗：{tokens.get('total_tokens', 0)}"
-                    f"（输入{tokens.get('prompt_tokens', 0)} + "
-                    f"输出{tokens.get('completion_tokens', 0)}）"
-                )
-            else:
-                token_line = "Token消耗：未知"
-            search_backend = search_result.get("effective_backend", "")
-            search_service_label = (
-                BACKEND_LABELS.get(search_backend, search_backend)
-                if search_backend
-                else "未使用"
+        sender_name = event.get_sender_name() or sender_id
+        game_mode = f"随机-{game_name}" if is_random else game_name
+        tokens = ai_result.get("token_usage") or {}
+        token_available = ai_result.get("token_available") is True
+        if token_available:
+            token_line = (
+                f"Token消耗：{tokens.get('total_tokens', 0)}"
+                f"（输入{tokens.get('prompt_tokens', 0)} + "
+                f"输出{tokens.get('completion_tokens', 0)}）"
             )
-            search_valid_count = len(search_result.get("results", []))
+        else:
+            token_line = "Token消耗：未知"
+        search_backend = search_result.get("effective_backend", "")
+        search_service_label = (
+            BACKEND_LABELS.get(search_backend, search_backend)
+            if search_backend
+            else "未使用"
+        )
+        search_valid_count = len(search_result.get("results", []))
 
-            usage = await self.rate_limiter.get_usage_status(
-                identity_key, self
+        usage = await self.rate_limiter.get_usage_status(
+            identity_key, self
+        )
+        if is_admin:
+            usage_str = "管理员（不受会话频率限制）"
+        elif usage["window_minutes"] <= 0 and usage["daily_max"] <= 0:
+            usage_str = "不限制"
+        elif usage["window_minutes"] <= 0:
+            usage_str = (
+                f"窗口不限制，今日：{usage['daily_used']}/"
+                f"{usage['daily_max']}"
             )
-            if is_admin:
-                usage_str = "管理员（不受会话频率限制）"
-            elif usage["window_minutes"] <= 0 and usage["daily_max"] <= 0:
-                usage_str = "不限制"
-            elif usage["window_minutes"] <= 0:
-                usage_str = (
-                    f"窗口不限制，今日：{usage['daily_used']}/"
-                    f"{usage['daily_max']}"
-                )
-            elif usage["daily_max"] <= 0:
-                usage_str = (
-                    f"窗口：{usage['window_used']}/{usage['window_max']}"
-                    f"（{usage['window_minutes']}分钟），今日不限制"
-                )
-            else:
-                usage_str = (
-                    f"窗口：{usage['window_used']}/{usage['window_max']}"
-                    f"（{usage['window_minutes']}分钟），今日："
-                    f"{usage['daily_used']}/{usage['daily_max']}"
-                )
+        elif usage["daily_max"] <= 0:
+            usage_str = (
+                f"窗口：{usage['window_used']}/{usage['window_max']}"
+                f"（{usage['window_minutes']}分钟），今日不限制"
+            )
+        else:
+            usage_str = (
+                f"窗口：{usage['window_used']}/{usage['window_max']}"
+                f"（{usage['window_minutes']}分钟），今日："
+                f"{usage['daily_used']}/{usage['daily_max']}"
+            )
 
-            info_text = "\n".join([
-                f"调用者：{sender_name}（{sender_id}）",
-                f"选定游戏：{game_mode}",
-                f"生成模型：{ai_result['model']}",
-                token_line,
-                f"搜索服务：{search_service_label}",
-                f"搜索条目：{search_valid_count}",
-                f"限制窗口：{usage_str}",
-            ])
+        info_text = "\n".join([
+            f"调用者：{sender_name}（{sender_id}）",
+            f"选定游戏：{game_mode}",
+            f"生成模型：{ai_result['model']}",
+            token_line,
+            f"搜索服务：{search_service_label}",
+            f"搜索条目：{search_valid_count}",
+            f"限制窗口：{usage_str}",
+        ])
 
         # QQ 走四节点合并转发；其他平台或适配器明确拒绝时降级为普通消息。
         if supports_forward(event):

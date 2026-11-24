@@ -645,10 +645,8 @@ class ConfigCenterAPI:
                 "article_length_level",
                 self.plugin.config.get("article_length_level", 1000),
             )
+            # 与启动读取共用同一条归一规则：500.9 等非整数一律回退 1000。
             level = normalize_article_length_level(raw_level)
-            if str(raw_level).strip() not in {"500", "1000", "1500", "2000"}:
-                # 缺省或无效一律回到 1000，并在保存结果里回传实际档位。
-                level = 1000
             return {
                 "preset_games": [str(x).strip() for x in games if str(x).strip()],
                 "show_generation_stats": bool(data.get("show_generation_stats", True)),
@@ -951,9 +949,6 @@ class ConfigCenterAPI:
         elif section == "advanced":
             self.plugin.preset_games = list(
                 self.plugin.config.get("preset_games", [])
-            )
-            self.plugin.show_generation_stats = bool(
-                self.plugin.config.get("show_generation_stats", True)
             )
             self.plugin.article_length_level = normalize_article_length_level(
                 self.plugin.config.get("article_length_level", 1000)

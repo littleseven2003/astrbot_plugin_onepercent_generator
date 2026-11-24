@@ -72,7 +72,7 @@ class PromptAndPostProcessTests(unittest.TestCase):
         )
 
     def test_final_message_uses_user_game_name(self):
-        message = build_final_message("原神", "发售平台：PC")
+        message = build_final_message("原神", "发售平台：PC\n正文段落。")
 
         self.assertIn("游戏名称：原神", message)
         self.assertTrue(
@@ -876,15 +876,17 @@ class ActivityFormatTests(unittest.TestCase):
         )
         self.assertIn("游戏当时发售平台：PS5", message)
 
-    def test_body_label_kept_with_natural_fallback_when_body_missing(self):
-        # 模型只返回前置字段时，固定模板保留「正文：」并给自然兜底，不出现占位符。
-        message = build_final_message(
-            "原神",
-            "游戏当时发售平台：PC\n推荐人群（理由）：喜欢探索的人",
+    def test_body_missing_raises_instead_of_generic_fallback(self):
+        # 只有元信息、没有正文时按失败处理，不再用通用文案伪装成成品。
+        from astrbot_plugin_onepercent_generator.post_process import (
+            EmptyArticleBody,
         )
-        self.assertIn("\n正文：", message)
-        self.assertNotIn("【请补充", message)
-        self.assertNotIn("标题：", message)
+
+        with self.assertRaises(EmptyArticleBody):
+            build_final_message(
+                "原神",
+                "游戏当时发售平台：PC\n推荐人群（理由）：喜欢探索的人",
+            )
 
     def test_time_conflicting_with_release_year_is_replaced(self):
         # 素材明确 2022 年发售，模型写 2018 年春天属于明显穿帮：换成发售后不久。

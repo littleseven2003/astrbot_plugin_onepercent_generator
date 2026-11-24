@@ -291,7 +291,7 @@ class WritingPromptTruthBoundaryTests(unittest.TestCase):
                     self.assertIn("【用户真实经历】\n未提供", prompt)
 
     def test_post_processing_still_uses_user_game_name(self):
-        body = "标题：错误\n游戏名称：错误\n正文：\n发售平台：PC"
+        body = "标题：错误\n游戏名称：错误\n正文：\n发售平台：PC\n正文段落。"
         cleaned = strip_generated_title_and_game_name(body)
         final = build_final_message("原神", cleaned)
 

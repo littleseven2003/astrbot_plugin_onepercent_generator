@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import time
 from urllib.parse import urlparse
 
@@ -18,8 +20,14 @@ import httpx
 from .ai_client import (
     AIClient,
     AIClientAPIError,
+    AIClientEmptyResponse,
     AIClientError,
     AIClientNotConfigured,
+    AIClientTimeout,
+    MAX_ATTEMPTS,
+    MIN_ATTEMPT_SECONDS,
+    TOTAL_DEADLINE_SECONDS,
+    is_retryable_error,
 )
 from .prompt import SYSTEM_PROMPT
 
@@ -349,18 +357,36 @@ class ModelService:
         return provider
 
     async def _astrbot_generate(
-        self, prompt: str, umo: str = "", system_prompt: str = ""
+        self, prompt: str, umo: str = "", system_prompt: str = "",
+        max_tokens: int | None = None,
     ) -> dict:
+        """单次调用 AstrBot Provider；空正文按可重试错误抛出。"""
         start = time.monotonic()
         provider = await self._astrbot_provider(umo)
+        kwargs = {
+            "chat_provider_id": provider.meta().id,
+            "prompt": prompt,
+            "system_prompt": system_prompt or None,
+        }
+        # 只在 Provider 明确支持时传输出预算，避免给不兼容接口强塞参数。
+        if isinstance(max_tokens, int) and max_tokens > 0:
+            try:
+                params = inspect.signature(
+                    self.context.llm_generate
+                ).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "max_tokens" in params:
+                kwargs["max_tokens"] = max_tokens
         try:
-            response = await self.context.llm_generate(
-                chat_provider_id=provider.meta().id,
-                prompt=prompt,
-                system_prompt=system_prompt or None,
-            )
+            response = await self.context.llm_generate(**kwargs)
         except AIClientError:
             raise
+        except asyncio.TimeoutError as exc:
+            raise AIClientTimeout(
+                "AstrBot 模型调用超时",
+                "❌ AstrBot 模型生成超时，请稍后重试",
+            ) from exc
         except Exception as exc:
             raise ModelServiceError(
                 f"AstrBot 模型调用失败: {type(exc).__name__}",
@@ -369,7 +395,8 @@ class ModelService:
 
         content = str(getattr(response, "completion_text", "") or "")
         if not content.strip():
-            raise ModelServiceError(
+            # 首次空正文允许重试一次；由 generate() 统一控制尝试次数。
+            raise AIClientEmptyResponse(
                 "AstrBot 模型返回空正文",
                 "❌ AstrBot 模型未返回有效内容",
             )
@@ -394,17 +421,102 @@ class ModelService:
             "truncated": False,
         }
 
-    async def generate(self, prompt: str, umo: str = "") -> dict:
+    async def _astrbot_generate_with_retry(
+        self, prompt: str, umo: str = "", max_tokens: int | None = None,
+        request_id: str = "", on_attempt=None,
+    ) -> dict:
+        """AstrBot Provider 与手动 API 共用同一套重试契约。"""
+        deadline = time.monotonic() + TOTAL_DEADLINE_SECONDS
+        last_error: Exception | None = None
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            started = time.monotonic()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                last_error = AIClientTimeout(
+                    "AstrBot 模型调用超出总时限",
+                    "❌ AstrBot 模型生成超时，请稍后重试",
+                )
+                break
+            try:
+                result = await asyncio.wait_for(
+                    self._astrbot_generate(
+                        prompt, umo=umo, max_tokens=max_tokens
+                    ),
+                    timeout=remaining,
+                )
+            except (AIClientError, asyncio.TimeoutError) as exc:
+                if isinstance(exc, asyncio.TimeoutError):
+                    exc = AIClientTimeout(
+                        "AstrBot 模型调用超时",
+                        "❌ AstrBot 模型生成超时，请稍后重试",
+                    )
+                last_error = exc
+                retryable = is_retryable_error(exc) and attempt < MAX_ATTEMPTS
+                exc_remaining = deadline - time.monotonic()
+                can_retry = retryable and exc_remaining > MIN_ATTEMPT_SECONDS
+                await self._emit_attempt(on_attempt, {
+                    "request_id": request_id,
+                    "attempt": attempt,
+                    "max_attempts": MAX_ATTEMPTS,
+                    "status": "failed",
+                    "error_category": type(exc).__name__,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                    "will_retry": can_retry,
+                })
+                if not can_retry:
+                    raise exc
+                continue
+            result["request_id"] = request_id
+            result["attempts"] = attempt
+            await self._emit_attempt(on_attempt, {
+                "request_id": request_id,
+                "attempt": attempt,
+                "max_attempts": MAX_ATTEMPTS,
+                "status": "success",
+                "error_category": "",
+                "duration_ms": int((time.monotonic() - started) * 1000),
+                "will_retry": False,
+                "model": result.get("model", ""),
+                "token_usage": result.get("token_usage"),
+                "token_available": bool(result.get("token_available")),
+            })
+            return result
+        raise last_error or AIClientError("AstrBot 模型调用失败")
+
+    @staticmethod
+    async def _emit_attempt(on_attempt, payload: dict) -> None:
+        if on_attempt is None:
+            return
+        try:
+            outcome = on_attempt(payload)
+            if hasattr(outcome, "__await__"):
+                await outcome
+        except Exception:
+            pass
+
+    async def generate(
+        self, prompt: str, umo: str = "", max_tokens: int | None = None,
+        request_id: str = "", on_attempt=None,
+    ) -> dict:
         if self.source == MODEL_SOURCE_ASTRBOT:
-            return await self._astrbot_generate(
-                prompt, umo=umo, system_prompt=SYSTEM_PROMPT
+            return await self._astrbot_generate_with_retry(
+                prompt,
+                umo=umo,
+                max_tokens=max_tokens,
+                request_id=request_id,
+                on_attempt=on_attempt,
             )
         if self.manual_client is None:
             raise AIClientNotConfigured(
                 "手动模型未初始化",
                 "❌ 手动模型配置不可用，请到模型配置页检查",
             )
-        return await self.manual_client.generate(prompt)
+        return await self.manual_client.generate(
+            prompt,
+            max_tokens=max_tokens,
+            request_id=request_id,
+            on_attempt=on_attempt,
+        )
 
     async def summarize_search(
         self, game_name: str, raw_text: str, max_chars: int = 150,

@@ -28,7 +28,15 @@ PENDING_MARKERS = {
     "游玩时间": "玩了一段时间",
     "推荐人群": "喜欢这类游戏的玩家",
 }
-BODY_FALLBACK = "这款游戏有自己的节奏，适合慢慢体验，具体感受等你自己上手。"
+# 正文只能来自模型写作；只有元信息、没有正文时按失败处理，不再用
+# 通用文案伪装成成品。
+BODY_FALLBACK = ""
+# 模型自动生成的三个前置字段允许的最大长度；用户显式提供的值不截断。
+FIELD_MAX_CHARS = {
+    "发售平台": 20,
+    "游玩时间": 20,
+    "推荐人群": 40,
+}
 
 _TAIL_LINE_RE = re.compile(
     r"^\s*(?:\*\*)?\s*(?:许愿卡牌?|游戏\s*[Ii][Dd]|账号\s*[Ii][Dd]|区服|服务器|系统)\s*(?:\*\*)?\s*[:：]"
@@ -327,6 +335,19 @@ def strip_generated_title_and_game_name(text: str) -> str:
         result,
         flags=re.MULTILINE | re.IGNORECASE,
     )
+    # 模型有时会复述活动说明后的固定括号行，拼装后会与程序模板重复。
+    result = re.sub(
+        r'^.*(?:这个需要加|省得新玩家不知道).*$',
+        '',
+        result,
+        flags=re.MULTILINE,
+    )
+    result = re.sub(
+        r'^\s*活动说明\s*[:：].*$',
+        '',
+        result,
+        flags=re.MULTILINE,
+    )
     return result.strip()
 
 
@@ -386,6 +407,23 @@ def _is_placeholder(value: str) -> bool:
     )
 
 
+def limit_field_value(canonical: str, value: str) -> str:
+    """限制模型自动生成的前置字段长度，优先在句末/逗号处截断。
+
+    只用于模型输出；用户显式填写的平台、时间、推荐人群不会经过这里。
+    """
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    limit = FIELD_MAX_CHARS.get(canonical)
+    if not limit or len(text) <= limit:
+        return text
+    cut = text[:limit]
+    for separators in ("。；;！!？?", "，,、"):
+        index = max(cut.rfind(sep) for sep in separators)
+        if index >= limit // 2:
+            return cut[:index].strip()
+    return cut.rstrip("，,、；;。 ")
+
+
 def split_article(
     ai_body: str,
     has_experience: bool = False,
@@ -441,7 +479,7 @@ def split_article(
                 if canonical not in missing:
                     missing.append(canonical)
                 continue
-            prefix[canonical] = value
+            prefix[canonical] = limit_field_value(canonical, value)
             continue
 
         if skip_story:
@@ -464,10 +502,25 @@ def prepare_article_body(
     return data["body"], data["missing"]
 
 
+# 正文计数排除空白与标点，只统计实际文字，用于档位验收与统计。
+_PUNCTUATION_RE = re.compile(
+    r"[\s，。；;、！!？?,.\"'“”‘’（）()【】《》〈〉…—\-－·:：/\\|]+"
+)
+
+
+def count_article_chars(text: str) -> int:
+    """按正文文字计数，排除标题、字段行、空白和标点。"""
+    return len(_PUNCTUATION_RE.sub("", str(text or "")))
+
+
 def article_body_length(ai_body: str, has_experience: bool = False) -> int:
-    """统计清理后正文的非空白字符数，不把标题/提示算入。"""
+    """统计清理后正文的文字数（不含空白与标点）。"""
     body, _missing = prepare_article_body(ai_body, has_experience)
-    return len(re.sub(r"\s+", "", body))
+    return count_article_chars(body)
+
+
+class EmptyArticleBody(ValueError):
+    """模型只返回元信息、没有可用正文。"""
 
 
 
@@ -721,7 +774,10 @@ def build_final_message(
         lines.append(f"{PREFIX_LABELS[label]}：{value or PENDING_MARKERS[label]}")
     content = "\n".join(lines)
     # 官方模板：正文标签与首段同一行，后续段落保留原有换行。
-    content += "\n正文：" + (data["body"].lstrip() if data["body"] else BODY_FALLBACK)
+    body_text = data["body"].lstrip()
+    if not body_text.strip():
+        raise EmptyArticleBody("模型输出只有元信息，没有可用正文")
+    content += "\n正文：" + body_text
     tail = []
     for label in OPTIONAL_TAIL_FIELDS:
         value = str((extras or {}).get(label) or "").strip()

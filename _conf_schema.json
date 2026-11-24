@@ -273,9 +273,9 @@
     "invisible": true
   },
   "show_generation_stats": {
-    "description": "生成后发送统计信息",
+    "description": "【已废弃】生成信息固定随帖文发送",
     "type": "bool",
-    "hint": "统一配置中心是日常入口；此 schema 仅用于默认值、持久化和旧配置迁移。",
+    "hint": "v0.5.0 起生成信息固定为七行并随帖文发送；此字段仅保留旧配置兼容，不再影响输出。",
     "default": true,
     "invisible": true
   },

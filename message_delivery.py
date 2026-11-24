@@ -14,24 +14,30 @@ FORWARD_PLATFORMS = {"aiocqhttp"}
 MESSAGE_CHUNK_LIMIT = 1800
 MISSING_IMAGE_TEXT = "配图暂不可用"
 FORWARD_SENDER_NAME = "小作文生成器"
-# 明确表示适配器不支持合并转发的错误关键字；命中才安全降级。
+# 只有协议端明确返回“动作不存在/不支持”时才降级；网络错误即使文本里
+# 带这些词也不能当明确拒绝，避免重复补发全文。
 UNSUPPORTED_MARKERS = (
     "not supported",
     "unsupported",
     "不支持",
     "unknown action",
     "api not found",
-    "retcode=100",
-    "retcode=1400",
+    "action not found",
 )
+# OneBot 常见“接口不存在/参数不受支持”的返回码（NapCat、go-cqhttp）。
+UNSUPPORTED_RETCODES = frozenset({100, 1400, 1404})
 
 
 def split_title_and_post(final_message: str) -> tuple[str, str]:
-    """把成品拆成标题行与其余帖文（标题单独作为节点 1）。"""
+    """把成品拆成标题行与其余帖文（标题单独作为节点 1）。
+
+    其余帖文保留标题后的原始换行，普通消息降级时可以逐字拼回完整模板；
+    合并转发节点 3 会在组装时去掉开头空行。
+    """
     text = str(final_message or "")
     first_line, sep, rest = text.partition("\n")
     if first_line.startswith("【我的百分之一】"):
-        return first_line.strip(), rest.lstrip("\n") if sep else ""
+        return first_line.strip(), rest if sep else ""
     return "", text
 
 
@@ -60,7 +66,11 @@ def build_forward_nodes(
     nodes = [
         Node(content=[Plain(text=title)], name=sender_name, uin=sender_id),
         Node(content=[content_image], name=sender_name, uin=sender_id),
-        Node(content=[Plain(text=post_text)], name=sender_name, uin=sender_id),
+        Node(
+            content=[Plain(text=str(post_text or "").lstrip("\n"))],
+            name=sender_name,
+            uin=sender_id,
+        ),
     ]
     if info_text:
         nodes.append(
@@ -78,10 +88,44 @@ def supports_forward(event) -> bool:
     return str(platform or "").lower() in FORWARD_PLATFORMS
 
 
+def _retcode_of(exc: Exception):
+    try:
+        return int(getattr(exc, "retcode"))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _action_message(exc: Exception) -> str:
+    result = getattr(exc, "result", None)
+    if isinstance(result, dict):
+        for key in ("msg", "message", "wording"):
+            value = result.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return ""
+
+
 def is_unsupported_error(exc: Exception) -> bool:
-    """适配器明确拒绝合并转发时返回 True，可安全降级为普通消息。"""
-    text = str(exc or "").lower()
-    return any(marker.lower() in text for marker in UNSUPPORTED_MARKERS)
+    """适配器是否明确拒绝合并转发；只有明确拒绝才允许降级补发全文。
+
+    按异常类型分流：
+    - ApiNotAvailable：接口不可用，可降级；
+    - HttpFailed 404/405/501：接口不存在，可降级；
+    - ActionFailed：只有 retcode 或协议消息明确表示“不支持/接口不存在”
+      才降级；其他 ActionFailed（例如限流、权限）结果不明，不补发；
+    - NetworkError 及其他异常：投递结果不明，绝不补发全文。
+    """
+    name = type(exc).__name__
+    if name == "ApiNotAvailable":
+        return True
+    if name == "HttpFailed":
+        return getattr(exc, "status_code", 0) in {404, 405, 501}
+    if name != "ActionFailed":
+        return False
+    if _retcode_of(exc) in UNSUPPORTED_RETCODES:
+        return True
+    message = _action_message(exc).lower()
+    return any(marker.lower() in message for marker in UNSUPPORTED_MARKERS)
 
 
 async def send_forward(event, nodes) -> None:
@@ -92,27 +136,25 @@ async def send_forward(event, nodes) -> None:
 
 
 def split_message(text: str, limit: int = MESSAGE_CHUNK_LIMIT) -> list[str]:
-    """按段落与长度拆消息，保留可复制正文。"""
+    """按段落与长度拆消息，所有分段按顺序拼接后与原文逐字一致。"""
     text = str(text or "")
     if not text:
         return []
+    limit = max(1, int(limit))
     if len(text) <= limit:
         return [text]
     chunks: list[str] = []
-    current = ""
-    for line in text.split("\n"):
-        candidate = line if not current else current + "\n" + line
-        if len(candidate) <= limit:
-            current = candidate
-            continue
-        if current:
-            chunks.append(current)
-        while len(line) > limit:
-            chunks.append(line[:limit])
-            line = line[limit:]
-        current = line
-    if current:
-        chunks.append(current)
+    start = 0
+    while start < len(text):
+        end = min(start + limit, len(text))
+        if end < len(text):
+            # 优先在换行处断开，但断点之后的换行必须留在下一段，
+            # 保证 "".join(chunks) == text。
+            newline = text.rfind("\n", start, end)
+            if newline >= start:
+                end = newline + 1
+        chunks.append(text[start:end])
+        start = end
     return chunks
 
 
@@ -120,6 +162,7 @@ def fallback_segments(
     title: str, post_text: str, image_bytes: bytes | None, info_text: str
 ) -> list:
     """普通消息降级：完整模板、有图附图、末尾生成信息。"""
+    # post_text 保留标题后的原始换行，直接拼接即可逐字还原完整帖文。
     full_text = f"{title}\n{post_text}" if title else post_text
     segments: list = [("text", chunk) for chunk in split_message(full_text)]
     if image_bytes:

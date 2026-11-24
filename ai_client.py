@@ -21,7 +21,8 @@ TIMEOUT_SECONDS = 120
 # 429 与临时 5xx；总时限覆盖重试与等待，避免无限拉长一次指令。
 MAX_ATTEMPTS = 2
 TOTAL_DEADLINE_SECONDS = 180
-RETRY_AFTER_MAX_SECONDS = 10
+# 重试必须给下一次调用留出最少时间；Retry-After 超过剩余预算时不重试。
+MIN_ATTEMPT_SECONDS = 5.0
 
 API_FORMAT_CHAT_COMPLETIONS = "chat_completions"
 API_FORMAT_RESPONSES = "responses"
@@ -53,6 +54,23 @@ KNOWN_RESPONSE_STATUSES = frozenset({
     "in_progress",
 })
 UNKNOWN_STATUS = "__unknown__"
+
+# 明确的短拒答文本（结构化拒答字段之外的最后一道兜底）。只在整段
+# 正文很短且以拒答开头时判定，避免误伤正常故事里的“抱歉”一词。
+REFUSAL_PREFIXES = (
+    "抱歉，我无法",
+    "抱歉，我不能",
+    "对不起，我无法",
+    "对不起，我不能",
+    "很抱歉，我无法",
+    "很抱歉，我不能",
+    "我无法协助",
+    "i'm sorry, but i can't",
+    "i am sorry, but i can't",
+    "i cannot assist",
+    "i can't help with",
+    "i'm unable to",
+)
 
 KNOWN_ERROR_CODES = frozenset({
     "invalid_request_error",
@@ -108,6 +126,10 @@ class AIClientEmptyResponse(AIClientError):
     """请求成功但服务未返回可用正文"""
 
 
+class AIClientRefusal(AIClientError):
+    """服务明确返回拒答（不是正文，也不重试）"""
+
+
 def is_retryable_error(exc: Exception) -> bool:
     """是否属于可重试类别：空正文、可恢复传输超时、429、临时 5xx。
 
@@ -122,6 +144,7 @@ def is_retryable_error(exc: Exception) -> bool:
             # 连接失败、连接被重置等传输错误，可重试一次。
             return True
         return exc.status == 429 or 500 <= exc.status <= 599
+    # 明确拒答、鉴权、配置、额度与内容过滤都不重试。
     return False
 
 
@@ -220,6 +243,27 @@ class AIClient:
         return f"{self.base_url}/chat/completions", payload
 
     @staticmethod
+    def _looks_like_refusal(text: str) -> bool:
+        """短正文且以明确拒答开头时按拒答处理。"""
+        stripped = str(text or "").strip().lower()
+        if not stripped or len(stripped) > 200:
+            return False
+        return any(
+            stripped.startswith(prefix.lower())
+            for prefix in REFUSAL_PREFIXES
+        )
+
+    @staticmethod
+    def _has_refusal_block(blocks) -> bool:
+        """响应内容里是否有结构化拒答块（不能当正文）。"""
+        if not isinstance(blocks, list):
+            return False
+        for block in blocks:
+            if isinstance(block, dict) and block.get("type") == "refusal":
+                return True
+        return False
+
+    @staticmethod
     def _text_from_blocks(blocks) -> str:
         """拼接最终文本块；推理、工具调用等非正文块一律忽略。"""
         if isinstance(blocks, str):
@@ -255,12 +299,34 @@ class AIClient:
             message = first.get("message") if first else None
             if not isinstance(message, dict):
                 raise ValueError("Chat Completions 响应缺少 message")
+            # 明确的拒答字段/拒答块不是正文，也不能靠重试碰运气。
+            if message.get("refusal"):
+                raise AIClientRefusal(
+                    "Chat Completions 返回明确拒答",
+                    "❌ AI 拒绝了本次请求，请调整输入后重试",
+                )
+            if self._has_refusal_block(message.get("content")):
+                raise AIClientRefusal(
+                    "Chat Completions 返回拒答块",
+                    "❌ AI 拒绝了本次请求，请调整输入后重试",
+                )
             content = self._text_from_blocks(message.get("content"))
             if not content.strip():
+                # 只有工具调用片段时不是成稿：按空正文处理，最多重试一次。
+                if message.get("tool_calls"):
+                    raise AIClientEmptyResponse(
+                        "Chat Completions 只返回工具调用片段",
+                        "❌ AI 服务未返回有效内容，请稍后重试",
+                    )
                 raise ValueError("Chat Completions 响应正文为空")
             return content
 
         if self.api_format == API_FORMAT_ANTHROPIC_MESSAGES:
+            if self._has_refusal_block(data.get("content")):
+                raise AIClientRefusal(
+                    "Anthropic Messages 返回拒答块",
+                    "❌ AI 拒绝了本次请求，请调整输入后重试",
+                )
             text_parts = []
             for item in data.get("content") or []:
                 if not isinstance(item, dict) or item.get("type") != "text":
@@ -280,8 +346,20 @@ class AIClient:
 
         text_parts = []
         for item in data.get("output") or []:
-            if not isinstance(item, dict) or item.get("type") != "message":
+            if not isinstance(item, dict):
                 continue
+            if item.get("type") == "refusal":
+                raise AIClientRefusal(
+                    "Responses API 返回拒答项",
+                    "❌ AI 拒绝了本次请求，请调整输入后重试",
+                )
+            if item.get("type") != "message":
+                continue
+            if self._has_refusal_block(item.get("content")):
+                raise AIClientRefusal(
+                    "Responses API 返回拒答块",
+                    "❌ AI 拒绝了本次请求，请调整输入后重试",
+                )
             text = self._text_from_blocks(item.get("content"))
             if text.strip():
                 text_parts.append(text)
@@ -479,13 +557,21 @@ class AIClient:
             ),
         }
 
-    async def generate(self, prompt: str, max_tokens: int | None = None) -> dict:
+    async def generate(
+        self,
+        prompt: str,
+        max_tokens: int | None = None,
+        request_id: str = "",
+        on_attempt=None,
+    ) -> dict:
         """
         调用 AI 生成内容（通用方法）
 
         Args:
             prompt: 用户 prompt
             max_tokens: 输出预算；为空时使用默认值（字数档位由调用方换算）
+            request_id: 同一次用户指令的标识，用于把失败与成功尝试关联起来
+            on_attempt: 每次尝试结束后的回调（同步或异步），用于尝试级统计
 
         Returns:
             {
@@ -493,9 +579,11 @@ class AIClient:
                 "model": str,
                 "api_format": str,
                 "duration_ms": int,
-                "token_usage": {"prompt_tokens": int, "completion_tokens": int, "total_tokens": int},
+                "token_usage": {...},
                 "finish_reason": str,
-                "truncated": bool
+                "truncated": bool,
+                "request_id": str,
+                "attempts": int,
             }
         """
         budget = max_tokens if isinstance(max_tokens, int) and max_tokens > 0 else MAX_TOKENS
@@ -504,6 +592,8 @@ class AIClient:
             user_prompt=prompt,
             temperature=TEMPERATURE,
             max_tokens=budget,
+            request_id=request_id,
+            on_attempt=on_attempt,
         )
 
     async def summarize_search(self, game_name: str, raw_text: str, max_chars: int = 150) -> dict:
@@ -529,36 +619,66 @@ class AIClient:
         )
 
     def _retry_wait_seconds(self, exc: Exception, deadline: float) -> float | None:
-        """重试前等待：遵守 Retry-After，并受总时限约束。"""
+        """重试前等待：完整遵守 Retry-After，并给下一次调用留出预算。
+
+        服务端要求等待多久就等多久，不再截断成固定上限；如果等待后剩余
+        时间不足以完成一次调用，则不重试，直接把错误交给上层。
+        """
         remaining = deadline - time.monotonic()
-        if remaining <= 1:
-            return None
         retry_after = getattr(exc, "retry_after", None)
         wait = 0.0
         if isinstance(retry_after, (int, float)) and retry_after > 0:
-            wait = min(float(retry_after), RETRY_AFTER_MAX_SECONDS)
-        return min(wait, max(0.0, remaining - 1.0))
+            wait = float(retry_after)
+        if wait + MIN_ATTEMPT_SECONDS > remaining:
+            return None
+        return wait
+
+    @staticmethod
+    async def _emit_attempt(on_attempt, payload: dict) -> None:
+        """通知尝试级统计回调；回调失败不能影响本次生成。"""
+        if on_attempt is None:
+            return
+        try:
+            outcome = on_attempt(payload)
+            if hasattr(outcome, "__await__"):
+                await outcome
+        except Exception:
+            logger.exception("[小作文生成器] 记录模型尝试统计失败")
 
     async def _call_ai(self, system_prompt: str, user_prompt: str,
-                       temperature: float = 0.8, max_tokens: int = 2048) -> dict:
+                       temperature: float = 0.8, max_tokens: int = 2048,
+                       request_id: str = "", on_attempt=None) -> dict:
         """带一次重试的模型调用。
 
         只对空正文、可恢复超时、429 与临时 5xx 重试一次；鉴权、配置、
-        额度、内容过滤与明确失败状态直接抛出。重试不改变频率额度，
-        而是复用同一次用户指令。
+        额度、内容过滤、明确拒答与明确失败状态直接抛出。重试不改变频率
+        额度，而是复用同一次用户指令；每次尝试都通过 on_attempt 记录。
         """
         deadline = time.monotonic() + TOTAL_DEADLINE_SECONDS
         last_error: Exception | None = None
         for attempt in range(1, MAX_ATTEMPTS + 1):
+            started = time.monotonic()
             try:
-                return await self._call_ai_once(
-                    system_prompt, user_prompt, temperature, max_tokens
+                result = await self._call_ai_once(
+                    system_prompt, user_prompt, temperature, max_tokens,
+                    deadline=deadline,
                 )
             except AIClientError as exc:
                 last_error = exc
-                if attempt >= MAX_ATTEMPTS or not is_retryable_error(exc):
+                retryable = is_retryable_error(exc) and attempt < MAX_ATTEMPTS
+                wait = self._retry_wait_seconds(exc, deadline) if retryable else None
+                await self._emit_attempt(on_attempt, {
+                    "request_id": request_id,
+                    "attempt": attempt,
+                    "max_attempts": MAX_ATTEMPTS,
+                    "status": "failed",
+                    "error_category": type(exc).__name__,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                    "will_retry": wait is not None,
+                    "retry_after": getattr(exc, "retry_after", None),
+                })
+                if not retryable:
                     raise
-                wait = self._retry_wait_seconds(exc, deadline)
                 if wait is None:
                     logger.warning(
                         "[小作文生成器] AI 重试超出总时限，放弃重试: %s",
@@ -571,13 +691,40 @@ class AIClient:
                 )
                 if wait > 0:
                     await asyncio.sleep(wait)
+                continue
+            result["request_id"] = request_id
+            result["attempts"] = attempt
+            await self._emit_attempt(on_attempt, {
+                "request_id": request_id,
+                "attempt": attempt,
+                "max_attempts": MAX_ATTEMPTS,
+                "status": "success",
+                "error_category": "",
+                "duration_ms": int((time.monotonic() - started) * 1000),
+                "will_retry": False,
+                "model": result.get("model", self.model),
+                "token_usage": result.get("token_usage"),
+                "token_available": bool(result.get("token_available")),
+                "finish_reason": result.get("finish_reason", ""),
+                "truncated": bool(result.get("truncated")),
+            })
+            return result
         raise last_error or AIClientError("AI 调用失败")
 
     async def _call_ai_once(self, system_prompt: str, user_prompt: str,
-                       temperature: float = 0.8, max_tokens: int = 2048) -> dict:
+                       temperature: float = 0.8, max_tokens: int = 2048,
+                       deadline: float | None = None) -> dict:
         """
-        单次 AI 调用
+        单次 AI 调用；单次耗时也受总时限约束，不能靠两次长请求拖过总预算。
         """
+        deadline = deadline or (time.monotonic() + TOTAL_DEADLINE_SECONDS)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AIClientTimeout(
+                "AI 调用超出总时限",
+                "❌ AI 生成超时，请稍后重试",
+            )
+        attempt_timeout = max(0.1, min(float(TIMEOUT_SECONDS), remaining))
         if not self.is_configured:
             msg = "未配置 AI 模型信息（Base URL 或 API Key 为空）"
             logger.error(f"[小作文生成器] {msg}")
@@ -612,48 +759,83 @@ class AIClient:
         start_time = time.time()
 
         try:
-            resp = await client.post(url, json=payload, headers=headers)
+            resp = await asyncio.wait_for(
+                client.post(url, json=payload, headers=headers),
+                timeout=attempt_timeout,
+            )
             resp.raise_for_status()
             data = resp.json()
+            if time.monotonic() >= deadline:
+                # 响应在总时限之后才回来：按超时失败处理，不把迟到的正文
+                # 当作成功交付。
+                raise AIClientTimeout(
+                    "AI 调用超出总时限",
+                    "❌ AI 生成超时，请稍后重试",
+                )
 
             self._check_response_status(data)
+            finish_reason = ""
+            truncated = False
             if self.api_format == API_FORMAT_CHAT_COMPLETIONS:
                 choices = data.get("choices")
-                first = choices[0] if isinstance(choices, list) and choices else None
-                if isinstance(first, dict):
-                    reason = first.get("finish_reason")
-                    if isinstance(reason, str) and reason.strip().lower() == "content_filter":
+                choice = (
+                    choices[0]
+                    if isinstance(choices, list) and choices
+                    and isinstance(choices[0], dict)
+                    else None
+                )
+                raw_reason = choice.get("finish_reason") if choice else None
+                if isinstance(raw_reason, str):
+                    candidate = raw_reason.strip().lower()
+                    if candidate == "content_filter":
                         raise AIClientAPIError(
                             "AI 响应被内容过滤",
                             "❌ AI 回答因内容安全过滤而中断，请调整输入后重试",
                             status=400,
                         )
+                    if candidate in {
+                        "stop", "length", "content_filter",
+                        "tool_calls", "function_call",
+                    }:
+                        finish_reason = candidate
+                        truncated = candidate == "length"
+            elif self.api_format == API_FORMAT_ANTHROPIC_MESSAGES:
+                raw_reason = data.get("stop_reason")
+                if isinstance(raw_reason, str):
+                    candidate = raw_reason.strip().lower()
+                    if candidate == "refusal":
+                        raise AIClientRefusal(
+                            "Anthropic Messages 明确拒答",
+                            "❌ AI 拒绝了本次请求，请调整输入后重试",
+                        )
+                    if candidate in {"max_tokens", "model_context_window_exceeded"}:
+                        finish_reason = "length" if candidate == "max_tokens" else candidate
+                        truncated = True
+                    elif candidate in {"end_turn", "stop_sequence"}:
+                        finish_reason = "stop"
             try:
                 content = self._extract_content(data)
             except ValueError as e:
                 logger.error("[小作文生成器] AI 响应没有可用正文: %s", e)
+                if truncated:
+                    raise AIClientIncomplete(
+                        "AI 响应达到输出上限且没有完整正文",
+                        "❌ AI 回答达到最大输出长度而被截断，请重试或降低字数档位",
+                    )
                 raise AIClientEmptyResponse(
                     f"AI 响应正文为空: {e}",
                     "❌ AI 服务未返回有效内容，请稍后重试",
+                )
+            if self._looks_like_refusal(content):
+                raise AIClientRefusal(
+                    "AI 返回明确拒答文本",
+                    "❌ AI 拒绝了本次请求，请调整输入后重试",
                 )
             duration_ms = int((time.time() - start_time) * 1000)
 
             token_usage = self._extract_token_usage(data)
             usage_raw = data.get("usage")
             token_available = isinstance(usage_raw, dict) and bool(usage_raw)
-            finish_reason = ""
-            truncated = False
-            if self.api_format == API_FORMAT_CHAT_COMPLETIONS:
-                choices = data.get("choices")
-                if isinstance(choices, list) and choices:
-                    choice = choices[0]
-                    if isinstance(choice, dict):
-                        raw_reason = choice.get("finish_reason")
-                        if isinstance(raw_reason, str):
-                            candidate = raw_reason.strip().lower()
-                            if candidate in {"stop", "length", "content_filter"}:
-                                finish_reason = candidate
-                                truncated = candidate == "length"
 
             logger.info(
                 f"[小作文生成器] AI 响应成功，长度: {len(content)} 字符，"
@@ -671,12 +853,12 @@ class AIClient:
                 "truncated": truncated,
             }
 
-        except httpx.TimeoutException:
-            msg = f"AI 请求超时（{TIMEOUT_SECONDS}s）: {self.model} @ {self.base_url}"
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            msg = f"AI 请求超时（单次上限 {attempt_timeout:.0f}s）: {self.model}"
             logger.error(f"[小作文生成器] {msg}")
             raise AIClientTimeout(
                 msg,
-                f"❌ AI 生成超时（{TIMEOUT_SECONDS}秒），请稍后重试",
+                "❌ AI 生成超时，请稍后重试",
             )
 
         except httpx.HTTPStatusError as e:
@@ -702,8 +884,8 @@ class AIClient:
                 f"❌ AI 调用失败：{detail}",
                 status=status,
             )
-            if status == 429:
-                raw_retry_after = e.response.headers.get("Retry-After")
+            raw_retry_after = e.response.headers.get("Retry-After")
+            if raw_retry_after is not None:
                 try:
                     error.retry_after = float(str(raw_retry_after).strip())
                 except (TypeError, ValueError):

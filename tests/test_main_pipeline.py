@@ -429,7 +429,8 @@ class MainPipelineTests(unittest.IsolatedAsyncioTestCase):
         texts = [item["text"] for item in messages]
         finals = [text for text in texts if text.startswith("【我的百分之一】")]
         self.assertEqual(len(finals), 1)
-        self.assertEqual(len(texts), 2)  # 进度提示 + 最终帖文，没有追加尾注
+        # 进度提示 + 最终帖文 + 固定七行生成信息（节点 4 恒定存在）。
+        self.assertEqual(len(texts), 3)
         for tail in ("前置信息还差", "可复制补充", "钓鱼", "真实经历"):
             self.assertNotIn(tail, finals[0])
 
@@ -445,7 +446,7 @@ class MainPipelineTests(unittest.IsolatedAsyncioTestCase):
         texts = [item["text"] for item in messages]
         finals = [text for text in texts if text.startswith("【我的百分之一】")]
         self.assertEqual(len(finals), 1)
-        self.assertEqual(len(texts), 2)  # 进度提示 + 最终帖文
+        self.assertEqual(len(texts), 3)  # 进度提示 + 最终帖文 + 生成信息
 
     async def test_experience_only_asks_for_game_without_random(self):
         plugin = make_plugin(search_result())
@@ -520,23 +521,20 @@ class MainPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("截断" in t for t in texts))
         self.assertTrue(event.stopped)
 
-    async def test_short_article_has_no_supplement_prompt(self):
+    async def test_metadata_only_output_is_a_failure(self):
+        # 只有元信息、没有正文：按失败处理，不再补一句通用文案当成品。
         plugin = make_plugin(search_result())
         fake_ai = FakeAIClient(generate_content="发售平台：PC")
         plugin.ai_client = fake_ai
 
         _, messages = await self._run(plugin)
 
-        final = [
-            m["text"] for m in messages
-            if m["text"].startswith("【我的百分之一】")
-        ][0]
-        self.assertNotIn("低于建议", final)
-        self.assertNotIn("未自动重试", final)
-        self.assertNotIn("发布前提示", final)
+        texts = [m["text"] for m in messages]
+        self.assertFalse(any(t.startswith("【我的百分之一】") for t in texts))
+        self.assertTrue(any("未返回有效正文" in t for t in texts))
 
-    async def test_prefix_only_output_gets_fallbacks_without_hint_tail(self):
-        # 模型只返回前置字段时：保留「正文：」并给自然兜底，不再追加尾注。
+    async def test_prefix_only_output_is_not_delivered(self):
+        # 只有字段行、没有正文：不能靠通用兜底文案伪装成成功交付。
         result = search_result()
         result["results"][0]["snippet"] = "公开资料：发售平台为 PC。"
         plugin = make_plugin(result)
@@ -549,16 +547,9 @@ class MainPipelineTests(unittest.IsolatedAsyncioTestCase):
         _, messages = await self._run(plugin, event)
 
         texts = [m["text"] for m in messages]
-        finals = [text for text in texts if text.startswith("【我的百分之一】")]
-        self.assertEqual(len(finals), 1)
         self.assertEqual(len(texts), 2)
-        final = finals[0]
-        self.assertIn("游戏当时发售平台：PC", final)
-        self.assertIn("推荐人群（理由）：喜欢慢节奏的人", final)
-        self.assertIn("\n正文：", final)
-        self.assertNotIn("【请补充", final)
-        for tail in ("前置信息还差", "可复制补充", "钓鱼"):
-            self.assertNotIn(tail, final)
+        self.assertFalse(any(t.startswith("【我的百分之一】") for t in texts))
+        self.assertIn("未返回有效正文", texts[-1])
 
     async def test_missing_prefix_fields_get_natural_fallbacks(self):
         # 模型漏填前置字段时给完整自然的兜底，不出现占位符。
@@ -573,7 +564,7 @@ class MainPipelineTests(unittest.IsolatedAsyncioTestCase):
             if item["text"].startswith("【我的百分之一】")
         ]
         self.assertEqual(len(finals), 1)
-        self.assertEqual(len(messages), 2)
+        self.assertEqual(len(messages), 3)  # 提示 + 帖文 + 生成信息
         final = finals[0]
         self.assertIn("游戏当时发售平台：多平台", final)
         self.assertIn("玩游戏的时间：玩了一段时间", final)
@@ -1148,7 +1139,13 @@ class ForwardDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_unsupported_forward_error_falls_back(self):
         plugin = self._plugin()
         event = FakeEvent("小作文 测试游戏", platform="aiocqhttp")
-        event.send_error = Exception("action not supported by adapter")
+
+        class ActionFailed(Exception):
+            def __init__(self, retcode, msg=""):
+                self.retcode = retcode
+                self.result = {"retcode": retcode, "msg": msg}
+
+        event.send_error = ActionFailed(1404, "API not found")
 
         messages = await self._run(plugin, event)
 

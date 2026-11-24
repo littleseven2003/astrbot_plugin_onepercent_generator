@@ -65,6 +65,61 @@ def _is_allowed_url(url: str) -> bool:
     return parsed.scheme == "https" and parsed.hostname in ALLOWED_HOSTS
 
 
+async def _read_limited_body(response, max_bytes: int):
+    """边读边计数；超过上限立即停止，不把整包读进内存。
+
+    返回 (data, too_large)。兼容实现了 aiter_bytes 的流式响应与只有
+    content 的简单替身。
+    """
+    aiter = getattr(response, "aiter_bytes", None)
+    if callable(aiter):
+        data = bytearray()
+        async for chunk in aiter():
+            data.extend(chunk)
+            if len(data) > max_bytes:
+                return None, True
+        return bytes(data), False
+    data = getattr(response, "content", b"") or b""
+    if len(data) > max_bytes:
+        return None, True
+    return bytes(data), False
+
+
+def _declared_too_large(headers) -> bool:
+    """Content-Length 已声明超限时直接拒绝，不开始读正文。"""
+    length = headers.get("content-length") if headers else None
+    if not length:
+        return False
+    try:
+        return int(length) > MAX_BYTES
+    except (TypeError, ValueError):
+        return False
+
+
+async def _fetch_once(client, url: str):
+    """请求一次，返回 (status, headers, data, too_large)。"""
+    stream = getattr(client, "stream", None)
+    if callable(stream):
+        async with stream("GET", url) as response:
+            status = getattr(response, "status_code", 0)
+            headers = getattr(response, "headers", {}) or {}
+            if status != 200:
+                return status, headers, b"", False
+            if _declared_too_large(headers):
+                return status, headers, b"", True
+            data, too_large = await _read_limited_body(response, MAX_BYTES)
+            return status, headers, data or b"", too_large
+    response = await client.get(url)
+    status = getattr(response, "status_code", 0)
+    headers = getattr(response, "headers", {}) or {}
+    if status != 200:
+        return status, headers, b"", False
+    if _declared_too_large(headers):
+        return status, headers, b"", True
+    data, too_large = await _read_limited_body(response, MAX_BYTES)
+    return status, headers, data or b"", too_large
+
+
 async def download_cover(game_name: str, client=None) -> bytes | None:
     """下载封面；任何限制不满足或失败都返回 None。"""
     url = cover_url_for(game_name)
@@ -78,26 +133,27 @@ async def download_cover(game_name: str, client=None) -> bytes | None:
             if not _is_allowed_url(url):
                 logger.warning("[小作文生成器] 封面地址不在白名单: %s", url)
                 return None
-            resp = await client.get(url)
-            status = getattr(resp, "status_code", 0)
+            status, headers, data, too_large = await _fetch_once(client, url)
             if status in (301, 302, 303, 307, 308):
-                location = resp.headers.get("location", "")
+                location = headers.get("location", "")
                 url = str(httpx.URL(url).join(location))
                 continue
             if status != 200:
                 return None
-            content_type = str(resp.headers.get("content-type", "")).lower()
+            content_type = str(headers.get("content-type", "")).lower()
             if not content_type.startswith("image/"):
                 return None
-            length = resp.headers.get("content-length")
+            length = headers.get("content-length")
             if length:
                 try:
                     if int(length) > MAX_BYTES:
                         return None
                 except (TypeError, ValueError):
                     pass
-            data = resp.content
-            if not data or len(data) > MAX_BYTES:
+            if too_large:
+                logger.warning("[小作文生成器] 封面超过大小上限，已中止下载")
+                return None
+            if not data:
                 return None
             return data
         return None

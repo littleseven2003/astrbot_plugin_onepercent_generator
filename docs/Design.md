@@ -23,10 +23,10 @@ QQ 消息
   → 用户频率限制
   → 选择或读取游戏名称
   → 按配置调用 AstrBot、搜索 API 或网页搜索
-  → 可选的 AI 搜索摘要
+  → 清洗后的素材直接进入写作模型（单次模型调用）
   → 生成推荐帖正文
   → 清理模型误输出的标题和游戏名称
-  → 发送正文及可选统计信息
+  → 拼装固定模板并发送（QQ 四节点合并转发或普通消息）
 ```
 
 管理员测试指令直接进入相应服务，不受普通用户白名单及频率限制。
@@ -36,7 +36,11 @@ QQ 消息
 | 模块 | 职责 |
 | --- | --- |
 | `main.py` | 插件注册、配置加载、事件处理和整体流程编排 |
-| `ai_client.py` | AI 请求、响应解析、错误分类、连接复用及资源释放 |
+| `ai_client.py` | AI 请求、响应解析、截断/拒答识别、重试与总时限、连接复用及资源释放 |
+| `model_service.py` | AstrBot Provider 与手动模型的统一调用、输出预算和尝试级回调 |
+| `message_delivery.py` | QQ 四节点合并转发、普通消息降级与分段拼回 |
+| `cover_image.py` | 按游戏匹配官方封面，限制来源、跳转、大小与耗时 |
+| `stats_store.py` | 请求、搜索、模型尝试与正文计数的本地统计 |
 | `search_service.py` | 搜索后端调度、超时、结果提取与合并 |
 | `prompt.py` | 经历输入解析、写作风格与提示词组装 |
 | `post_process.py` | 清理模型输出并拼装活动说明与最终正文 |
@@ -61,9 +65,7 @@ QQ 消息
 - `search_config.api_provider`、`api_key`、`api_base_url`：独立搜索 API 的配置，目前支持 Tavily。
 - `search_config.timeout_ms`：所有后端共享的搜索总时间预算；`per_backend_timeout_ms` 控制单后端上限。
 - `search_config.result_count`：每个搜索源采用的结果数，运行时限制为 1–10。
-- `search_config.summarize_enabled`：【高级】是否调用 AI 汇总搜索素材；默认关闭，清洗后的标题/来源/链接/片段直接传给生成模型（每次生成只调用一次写作模型）。
-- `search_config.material_max_chars` / `material_max_items` / `material_snippet_chars`：素材直传的总字数（默认 3000）、条数（默认 6）与单条片段（默认 400，按句子截断）。
-- `search_config.summarize_max_chars`：进入生成 Prompt 的摘要最大字数；`summary_input_max_chars` 限制 AI 汇总输入。
+- `search_config.material_max_chars` / `material_max_items` / `material_snippet_chars`：素材直传的总字数（默认 3000）、条数（默认 6）与单条片段（默认 400，按句子截断）。清洗后的标题/来源/链接/片段直接传给生成模型，每次生成只调用一次写作模型。
 
 ### 权限及限流配置
 
@@ -72,7 +74,8 @@ QQ 消息
 - `whitelist_umos`：完整 UMO 列表；空列表不限制，非空时精确匹配。
 - `whitelist_groups`、`whitelist_privates`：仅在 legacy 模式下分别生效，空列表各自允许全部群聊或私聊。
 - `rate_limit.*`：按 AstrBot 返回的发送者 ID 计数的窗口及每日请求上限。
-- `show_generation_stats`：是否在正文后发送模型、耗时、Token 和限流状态。
+- `article_length_level`：正文长度档位，500 / 1000 / 1500 / 2000，对应 400–600 / 800–1200 / 1200–1800 / 1600–2400 字；无效值回退 1000。
+- `show_generation_stats`：已废弃，仅保留旧配置兼容；生成信息固定以七行随帖文发送。
 
 ## 5. 外部服务边界
 
@@ -84,6 +87,7 @@ QQ 消息
 | --- | --- | --- | --- |
 | `chat_completions` | `POST {base_url}/chat/completions` | `messages`、`max_tokens` | `choices[0].message.content` |
 | `responses` | `POST {base_url}/responses` | `instructions`、`input`、`max_output_tokens` | `output` 中消息项目的 `output_text` 内容 |
+| `anthropic_messages` | `POST {base_url}/v1/messages` | `system`、`messages`、`max_tokens` | `content` 中的 `text` 块 |
 
 Responses 请求显式使用 `store: false`，避免无状态的插件生成请求被服务端默认保存。解析器同时兼容部分服务直接返回顶层 `output_text` 的情况。
 
