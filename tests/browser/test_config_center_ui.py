@@ -105,7 +105,11 @@ def _initial_state():
             "known_identities": [],
             "connectors": ["qq"],
         },
-        "advanced": {"preset_games": ["原神"], "show_generation_stats": True},
+        "advanced": {
+            "preset_games": ["原神"],
+            "show_generation_stats": True,
+            "article_length_level": 1000,
+        },
         "stats_started_at": 1.0,
     }
 
@@ -485,9 +489,13 @@ class MockBridgeServer:
                 "reset_timezone": data.get("reset_timezone", ""),
             })
         elif section == "advanced":
+            level = data.get("article_length_level", 1000)
             state["advanced"].update({
                 "preset_games": copy.deepcopy(data.get("preset_games") or []),
                 "show_generation_stats": bool(data.get("show_generation_stats")),
+                "article_length_level": (
+                    level if level in (500, 1000, 1500, 2000) else 1000
+                ),
             })
 
     def saves(self, section=None):
@@ -1604,6 +1612,42 @@ class ConfigCenterBrowserTests(unittest.TestCase):
         )
         self.assertGreaterEqual(len(self.server.saves("model")), 1)
         self.assertGreaterEqual(len(self.server.saves("rate")), 1)
+
+    def test_article_length_level_saves_and_reloads(self):
+        self.go("session")
+        options = self.page.locator("#articleLengthLevel option").all_inner_texts()
+        self.assertEqual(len(options), 4)
+        self.assertEqual(self.page.input_value("#articleLengthLevel"), "1000")
+
+        self.page.select_option("#articleLengthLevel", "2000")
+        self.wait_saves("advanced", 1)
+        self.assertEqual(
+            self.server.saves("advanced")[-1]["data"]["data"][
+                "article_length_level"
+            ],
+            2000,
+        )
+
+        # 用页面内点击刷新，避免短视口下顶栏被固定条遮挡。
+        self.page.evaluate("() => document.getElementById('refreshAll').click()")
+        self.page.wait_for_timeout(600)
+        self.page.wait_for_function(
+            "document.getElementById('sumModel').textContent !== '加载中…'"
+        )
+        self.go("session")
+        self.page.wait_for_timeout(200)
+        self.assertEqual(self.page.input_value("#articleLengthLevel"), "2000")
+
+        # 无效档位回到 1000。
+        self.server.state["advanced"]["article_length_level"] = 777
+        self.page.evaluate("() => document.getElementById('refreshAll').click()")
+        self.page.wait_for_timeout(600)
+        self.page.wait_for_function(
+            "document.getElementById('sumModel').textContent !== '加载中…'"
+        )
+        self.go("session")
+        self.page.wait_for_timeout(200)
+        self.assertEqual(self.page.input_value("#articleLengthLevel"), "1000")
 
     def test_model_key_blank_keeps_and_new_value_overwrites(self):
         # 审查回归：LLM 页只保留简洁 Key 输入，不再有「Key 操作/清除」控件。

@@ -19,11 +19,24 @@ from .model_config_api import ModelConfigAPI, _norm_base
 from .migration import migrate_legacy_config
 from .model_service import ModelService
 from .stats_store import StatsStore
+from .cover_image import download_cover
+from .message_delivery import (
+    FORWARD_SENDER_NAME,
+    build_forward_nodes,
+    fallback_segments,
+    is_unsupported_error,
+    send_forward,
+    split_title_and_post,
+    supports_forward,
+)
 from .post_process import build_final_message
 from .prompt import (
+    DEFAULT_ARTICLE_LENGTH_LEVEL,
     GAME_REQUIRED_MESSAGE,
+    article_output_tokens,
     build_main_prompt,
     choose_writing_variant,
+    normalize_article_length_level,
     is_thin_experience,
     needs_explicit_game,
     parse_activity_fields,
@@ -36,10 +49,8 @@ from .search_service import (
     SearchService,
     build_material_block,
     build_search_summary,
-    format_source_failures,
     prepare_search_digest,
     search_groups_from_config,
-    search_outcome_label,
 )
 
 @register(
@@ -78,6 +89,8 @@ class OnePercentGenerator(Star):
             "原神", "星露谷物语", "艾尔登法环", "塞尔达传说：王国之泪", "博德之门3",
         ])
         self.show_generation_stats = self.config.get("show_generation_stats", True)
+        # 封面下载器可在测试中替换，避免真实网络请求。
+        self.cover_fetcher = download_cover
         self.config_center_api = ConfigCenterAPI(self)
         plugin_name = "astrbot_plugin_onepercent_generator"
         routes = (
@@ -126,9 +139,6 @@ class OnePercentGenerator(Star):
             per_backend_timeout_ms=search_cfg.get(
                 "per_backend_timeout_ms", 0
             ),
-            summary_input_max_chars=search_cfg.get(
-                "summary_input_max_chars", 6000
-            ),
             result_count=search_cfg.get("result_count", 3),
             mode=search_cfg.get("mode"),
             fallback_enabled=search_cfg.get("fallback_enabled", False),
@@ -140,19 +150,10 @@ class OnePercentGenerator(Star):
         )
 
     def _sync_search_attrs(self, search_cfg: dict) -> None:
-        # 默认素材直传：只调用一次写作模型。AI 汇总保留为高级显式选项。
-        self.search_summarize_enabled = bool(
-            search_cfg.get("summarize_enabled", False)
+        # 只走素材直传：每次生成只调用一次写作模型，不再有 AI 汇总层。
+        self.article_length_level = normalize_article_length_level(
+            self.config.get("article_length_level", DEFAULT_ARTICLE_LENGTH_LEVEL)
         )
-        self.search_summarize_max_chars = search_cfg.get(
-            "summarize_max_chars", 150
-        )
-        try:
-            self.search_summary_input_max_chars = max(
-                200, int(search_cfg.get("summary_input_max_chars", 6000))
-            )
-        except (TypeError, ValueError):
-            self.search_summary_input_max_chars = 6000
         try:
             self.search_material_max_chars = max(
                 1000, min(int(search_cfg.get("material_max_chars", 3000)), 6000)
@@ -412,7 +413,10 @@ class OnePercentGenerator(Star):
             except Exception:
                 logger.exception("[小作文生成器] 记录搜索统计失败")
 
-    async def _call_model(self, method: str, *args, umo: str = "", **kwargs):
+    async def _call_model(
+        self, method: str, *args, umo: str = "", max_tokens: int | None = None,
+        **kwargs,
+    ):
         """调用统一模型层；兼容测试中注入的旧 FakeAIClient 签名。"""
         fn = getattr(self.ai_client, method)
         try:
@@ -420,15 +424,18 @@ class OnePercentGenerator(Star):
         except (TypeError, ValueError):
             signature = None
         accepts_umo = False
+        accepts_max_tokens = False
         if signature is not None:
-            accepts_umo = (
-                "umo" in signature.parameters
-                or any(
-                    item.kind == inspect.Parameter.VAR_KEYWORD
-                    for item in signature.parameters.values()
-                )
+            params = signature.parameters
+            has_kwargs = any(
+                item.kind == inspect.Parameter.VAR_KEYWORD
+                for item in params.values()
             )
+            accepts_umo = "umo" in params or has_kwargs
+            accepts_max_tokens = "max_tokens" in params or has_kwargs
         started = time.monotonic()
+        if max_tokens is not None and accepts_max_tokens:
+            kwargs["max_tokens"] = max_tokens
         try:
             if accepts_umo:
                 result = await fn(*args, umo=umo, **kwargs)
@@ -518,13 +525,13 @@ class OnePercentGenerator(Star):
         search_results = search_result.get("results") or []
         raw_summary = build_search_summary(
             search_results,
-            self.search_summary_input_max_chars,
+            self.search_material_max_chars,
         )
         if not raw_summary:
             raw_summary = prepare_search_digest(
                 search_result.get("summary", ""),
                 "",
-                self.search_summary_input_max_chars,
+                self.search_material_max_chars,
             )
         logger.info(
             "[小作文生成器] 搜索状态: %s, 后端: %s, 有效结果: %s, 游戏: %s",
@@ -559,48 +566,25 @@ class OnePercentGenerator(Star):
                 self.search_material_max_chars,
             )
 
-        ai_digest = ""
-        if raw_summary and self.search_summarize_enabled:
-            try:
-                digest_result = await self._call_model(
-                    "summarize_search",
-                    game_name,
-                    raw_summary,
-                    self.search_summarize_max_chars,
-                    umo=self._get_umo(event),
-                )
-                ai_digest = str(digest_result.get("content") or "")
-                logger.info(
-                    "[小作文生成器] 搜索汇总完成: %s 字符（高级选项）",
-                    len(ai_digest),
-                )
-            except AIClientError as e:
-                logger.warning(
-                    "[小作文生成器] 搜索汇总失败，回退素材直传: %s",
-                    e,
-                )
-        if (ai_digest or "").strip():
-            search_digest = prepare_search_digest(
-                "", ai_digest, self.search_summarize_max_chars
+        # 只有素材直传一条路径：清洗、去重、预算与后端顺序都在搜索层
+        # 完成，生成模型只调用一次。
+        search_digest = material_block
+        material_budget = self.search_material_max_chars
+        if not search_digest:
+            # 链接放不下时退化为不含链接的素材块：标题与片段仍入模，
+            # 字数、条数、单条片段同样受直传预算约束。
+            search_digest = build_material_block(
+                search_results,
+                material_budget,
+                self.search_material_max_items,
+                self.search_material_snippet_chars,
+                include_link=False,
             )
-        else:
-            search_digest = material_block
-            material_budget = self.search_material_max_chars
-            if not search_digest:
-                # 链接放不下时退化为不含链接的素材块：标题与片段仍入模，
-                # 字数、条数、单条片段同样受直传预算约束。
-                search_digest = build_material_block(
-                    search_results,
-                    material_budget,
-                    self.search_material_max_items,
-                    self.search_material_snippet_chars,
-                    include_link=False,
-                )
-            if not search_digest:
-                # 没有可用结构化条目时才退回文本摘要，兜底截断到素材预算。
-                search_digest = prepare_search_digest(
-                    raw_summary, "", material_budget
-                )
+        if not search_digest:
+            # 没有可用结构化条目时才退回文本摘要，兜底截断到素材预算。
+            search_digest = prepare_search_digest(
+                raw_summary, "", material_budget
+            )
 
         # 组装 Prompt：使用已受预算约束的搜索汇总；真实经历由用户
         # 显式提供，写作风格随机选择，但不改变游戏名或事实边界。
@@ -609,16 +593,31 @@ class OnePercentGenerator(Star):
             search_digest,
             experience=experience,
             variant=choose_writing_variant(random),
+            length_level=self.article_length_level,
         )
 
         # 调用 AI 生成小作文
         try:
             ai_result = await self._call_model(
-                "generate", prompt, umo=self._get_umo(event)
+                "generate", prompt,
+                umo=self._get_umo(event),
+                max_tokens=article_output_tokens(self.article_length_level),
             )
         except AIClientError as e:
             logger.error(f"[小作文生成器] AI 调用失败: {e}")
             yield event.plain_result(e.user_message)
+            event.stop_event()
+            return
+
+        # 空正文与明确截断按失败处理：不把半截稿当成品发出去。
+        if ai_result.get("truncated"):
+            logger.warning(
+                "[小作文生成器] 模型输出达到长度上限被截断，按失败处理: %s",
+                ai_result.get("finish_reason"),
+            )
+            yield event.plain_result(
+                "❌ AI 回答达到最大输出长度而被截断，请重试或降低字数档位"
+            )
             event.stop_event()
             return
 
@@ -635,50 +634,40 @@ class OnePercentGenerator(Star):
             # 模型时间早于已知发售年时换成「发售后不久」。
             known_facts=search_digest,
         )
-        yield event.plain_result(final_message)
-        # 组装生成信息
+        title, post_text = split_title_and_post(final_message)
+        platform_name = ""
+        try:
+            platform_name = str(event.get_platform_name() or "")
+        except Exception:
+            platform_name = ""
+        image_bytes = None
+        if platform_name:
+            image_bytes = await self.cover_fetcher(game_name)
+
+        # 生成信息固定七行：调用者、选定游戏、生成模型、Token消耗、
+        # 搜索服务、搜索条目、限制窗口；详细诊断留在后台统计。
+        info_text = ""
         if self.show_generation_stats:
             sender_name = event.get_sender_name() or sender_id
             game_mode = f"随机-{game_name}" if is_random else game_name
-            duration_s = f"{ai_result['duration_ms'] / 1000:.1f}秒"
             tokens = ai_result.get("token_usage") or {}
             token_available = ai_result.get("token_available") is True
-            search_provider = search_result.get("provider", "未使用")
-            search_duration = f"{search_result.get('duration_ms', 0) / 1000:.1f}秒"
-            search_backend = search_result.get("effective_backend", "")
-            search_backend_label = BACKEND_LABELS.get(
-                search_backend, search_backend or "无"
-            )
-            search_status = search_result.get("status", "failed")
-            search_outcome = search_outcome_label(search_result)
-            if search_status == "success":
-                if search_outcome == "已切换到其他后端":
-                    search_degraded = "是（已切换）"
-                elif search_result.get("partial"):
-                    search_degraded = "是（部分失败）"
-                else:
-                    search_degraded = "否"
-            elif search_status == "disabled":
-                search_degraded = "未调用（搜索关闭）"
-            elif search_status == "no_results":
-                search_degraded = "否（无有效结果）"
-            elif search_result.get("attempted"):
-                search_degraded = "否（全部失败）"
+            if token_available:
+                token_line = (
+                    f"Token消耗：{tokens.get('total_tokens', 0)}"
+                    f"（输入{tokens.get('prompt_tokens', 0)} + "
+                    f"输出{tokens.get('completion_tokens', 0)}）"
+                )
             else:
-                search_degraded = "未调用（无可用后端）"
+                token_line = "Token消耗：未知"
+            search_backend = search_result.get("effective_backend", "")
+            search_service_label = (
+                BACKEND_LABELS.get(search_backend, search_backend)
+                if search_backend
+                else "未使用"
+            )
             search_valid_count = len(search_result.get("results", []))
-            search_failure_reason = search_result.get("failure_reason", "")
-            search_partial = "是" if search_result.get("partial") else "否"
-            search_partial_failures = format_source_failures(
-                search_result.get("partial_failures", [])
-            )
-            search_cleanup = (
-                "未完成"
-                if search_result.get("cleanup_incomplete")
-                else "完成"
-            )
 
-            # 用户使用情况
             usage = await self.rate_limiter.get_usage_status(
                 identity_key, self
             )
@@ -703,41 +692,62 @@ class OnePercentGenerator(Star):
                     f"{usage['daily_used']}/{usage['daily_max']}"
                 )
 
-            info_lines = [
-                "📊 本次生成信息",
+            info_text = "\n".join([
                 f"调用者：{sender_name}（{sender_id}）",
-                f"指定游戏：{game_mode}",
+                f"选定游戏：{game_mode}",
                 f"生成模型：{ai_result['model']}",
-                f"API格式：{ai_result['api_format']}",
-                f"生成时间：{duration_s}",
-                (
-                    f"Token消耗：{tokens.get('total_tokens', 0)}"
-                    f"（输入{tokens.get('prompt_tokens', 0)} + "
-                    f"输出{tokens.get('completion_tokens', 0)}）"
-                    if token_available
-                    else "Token消耗：未知（上游未返回用量）"
-                ),
-                f"搜索服务：{search_provider}（{search_duration}）",
-                f"搜索后端：{search_backend_label}",
-                f"搜索状态：{search_outcome}",
-                f"搜索降级：{search_degraded}",
-                f"有效结果：{search_valid_count}",
-                f"搜索部分可用：{search_partial}",
-                f"搜索清理：{search_cleanup}",
-                *(
-                    [f"部分失败来源：{search_partial_failures}"]
-                    if search_partial_failures
-                    else []
-                ),
-                f"搜索汇总：{search_digest if search_digest else '无'}",
-                *(
-                    [f"搜索失败原因：{search_failure_reason}"]
-                    if search_result.get("status") == "failed"
-                    else []
-                ),
-                f"用户限制：{usage_str}",
-            ]
-            yield event.plain_result("\n".join(info_lines))
+                token_line,
+                f"搜索服务：{search_service_label}",
+                f"搜索条目：{search_valid_count}",
+                f"限制窗口：{usage_str}",
+            ])
+
+        # QQ 走四节点合并转发；其他平台或适配器明确拒绝时降级为普通消息。
+        if supports_forward(event):
+            try:
+                sender_uin = ""
+                try:
+                    sender_uin = str(event.get_self_id() or "")
+                except Exception:
+                    sender_uin = ""
+                await send_forward(
+                    event,
+                    build_forward_nodes(
+                        title,
+                        image_bytes,
+                        post_text,
+                        info_text,
+                        sender_name=FORWARD_SENDER_NAME,
+                        sender_id=sender_uin,
+                    ),
+                )
+                event.stop_event()
+                return
+            except Exception as exc:
+                if not is_unsupported_error(exc):
+                    # 发送结果不明时不重复投递全文，避免重复刷屏。
+                    logger.error(
+                        "[小作文生成器] 合并转发发送异常: %s",
+                        type(exc).__name__,
+                    )
+                    yield event.plain_result(
+                        "合并转发发送异常，未重复投递全文；请稍后重试。"
+                    )
+                    event.stop_event()
+                    return
+                logger.warning(
+                    "[小作文生成器] 适配器不支持合并转发，降级为普通消息"
+                )
+
+        for kind, payload in fallback_segments(
+            title, post_text, image_bytes, info_text
+        ):
+            if kind == "image":
+                from astrbot.core.message.components import Image
+
+                yield event.chain_result([Image.fromBytes(payload)])
+            else:
+                yield event.plain_result(payload)
         event.stop_event()
 
     # ========================================================================

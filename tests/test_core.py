@@ -14,6 +14,8 @@ from astrbot_plugin_onepercent_generator.ai_client import (  # noqa: E402
     API_FORMAT_CHAT_COMPLETIONS,
     API_FORMAT_RESPONSES,
     AIClient,
+    AIClientAPIError,
+    AIClientEmptyResponse,
     AIClientNotConfigured,
 )
 from astrbot_plugin_onepercent_generator.post_process import (  # noqa: E402
@@ -21,7 +23,10 @@ from astrbot_plugin_onepercent_generator.post_process import (  # noqa: E402
     strip_generated_title_and_game_name,
 )
 from astrbot_plugin_onepercent_generator.prompt import (  # noqa: E402
+    article_length_range,
+    article_output_tokens,
     build_main_prompt,
+    normalize_article_length_level,
     parse_activity_fields,
     parse_optional_extras,
     parse_writing_request,
@@ -1062,6 +1067,198 @@ class ActivityFormatTests(unittest.TestCase):
             {"许愿卡": "百分之一", "区服": "QQ", "系统": "iOS"},
         )
         self.assertEqual(parse_optional_extras("玩了 5 小时")[1], {})
+
+
+class AIClientRetryTests(unittest.IsolatedAsyncioTestCase):
+    """空正文与可恢复错误重试一次；不可恢复错误直接失败。"""
+
+    def _client(self, handler):
+        client = AIClient(
+            base_url="https://example.com/v1",
+            api_key="test-key",
+            model="test-model",
+        )
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        return client
+
+    async def test_reasoning_only_then_valid_response_retries_once(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return httpx.Response(200, json={
+                    "choices": [{
+                        "message": {
+                            "content": "",
+                            "reasoning_content": "只有推理内容",
+                        },
+                        "finish_reason": "stop",
+                    }],
+                })
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "正常正文"}}],
+            })
+
+        client = self._client(handler)
+        try:
+            result = await client.generate("生成")
+        finally:
+            await client.close()
+
+        self.assertEqual(result["content"], "正常正文")
+        self.assertEqual(calls["count"], 2)
+
+    async def test_content_blocks_are_joined_as_text(self):
+        async def handler(request):
+            return httpx.Response(200, json={
+                "choices": [{
+                    "message": {"content": [
+                        {"type": "text", "text": "第一段"},
+                        {"type": "text", "text": "第二段"},
+                    ]},
+                }],
+            })
+
+        client = self._client(handler)
+        try:
+            result = await client.generate("生成")
+        finally:
+            await client.close()
+
+        self.assertIn("第一段", result["content"])
+        self.assertIn("第二段", result["content"])
+
+    async def test_empty_twice_raises_after_one_retry(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": ""}}],
+            })
+
+        client = self._client(handler)
+        try:
+            with self.assertRaises(AIClientEmptyResponse):
+                await client.generate("生成")
+        finally:
+            await client.close()
+
+        self.assertEqual(calls["count"], 2)
+
+    async def test_rate_limit_retries_with_retry_after(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return httpx.Response(
+                    429, headers={"Retry-After": "0"},
+                    json={"error": {"code": "rate_limit_error"}},
+                )
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "重试成功"}}],
+            })
+
+        client = self._client(handler)
+        try:
+            result = await client.generate("生成")
+        finally:
+            await client.close()
+
+        self.assertEqual(result["content"], "重试成功")
+        self.assertEqual(calls["count"], 2)
+
+    async def test_auth_error_is_not_retried(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            return httpx.Response(401, json={"error": {"code": "invalid_api_key"}})
+
+        client = self._client(handler)
+        try:
+            with self.assertRaises(AIClientAPIError):
+                await client.generate("生成")
+        finally:
+            await client.close()
+
+        self.assertEqual(calls["count"], 1)
+
+    async def test_server_error_retries_once(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            return httpx.Response(503, json={"error": {"code": "server_error"}})
+
+        client = self._client(handler)
+        try:
+            with self.assertRaises(AIClientAPIError):
+                await client.generate("生成")
+        finally:
+            await client.close()
+
+        self.assertEqual(calls["count"], 2)
+
+    async def test_content_filter_is_not_retried(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            return httpx.Response(200, json={
+                "choices": [{
+                    "message": {"content": ""},
+                    "finish_reason": "content_filter",
+                }],
+            })
+
+        client = self._client(handler)
+        try:
+            with self.assertRaises(AIClientAPIError) as ctx:
+                await client.generate("生成")
+        finally:
+            await client.close()
+
+        self.assertEqual(calls["count"], 1)
+        self.assertIn("内容安全过滤", ctx.exception.user_message)
+
+
+class ArticleLengthLevelTests(unittest.TestCase):
+    """后台字数档位：归一、区间与入模文本。"""
+
+    def test_invalid_level_falls_back_to_1000(self):
+        for value in (None, "", "abc", 750, 0, -1, 99999):
+            with self.subTest(value=value):
+                self.assertEqual(normalize_article_length_level(value), 1000)
+
+    def test_valid_levels_keep_value(self):
+        for level in (500, 1000, 1500, 2000):
+            with self.subTest(level=level):
+                self.assertEqual(normalize_article_length_level(level), level)
+
+    def test_ranges_match_product_targets(self):
+        self.assertEqual(article_length_range(500), (400, 600))
+        self.assertEqual(article_length_range(1000), (800, 1200))
+        self.assertEqual(article_length_range(1500), (1200, 1800))
+        self.assertEqual(article_length_range(2000), (1600, 2400))
+        self.assertGreater(
+            article_output_tokens(2000), article_output_tokens(500)
+        )
+
+    def test_prompt_uses_selected_range(self):
+        for level, expected in (
+            (500, "400-600"),
+            (1000, "800-1200"),
+            (1500, "1200-1800"),
+            (2000, "1600-2400"),
+        ):
+            with self.subTest(level=level):
+                prompt = build_main_prompt(
+                    "测试游戏", "素材", length_level=level
+                )
+                self.assertIn(expected, prompt)
 
 
 if __name__ == "__main__":

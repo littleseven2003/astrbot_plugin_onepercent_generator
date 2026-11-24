@@ -3,6 +3,7 @@ AI API 调用模块
 封装 OpenAI 格式的 API 调用
 """
 
+import asyncio
 import logging
 import time
 
@@ -16,6 +17,11 @@ logger = logging.getLogger("astrbot")
 TEMPERATURE = 0.8
 MAX_TOKENS = 2048
 TIMEOUT_SECONDS = 120
+# 生成统一最多重试 1 次（首次 + 1 次），只针对空正文、可恢复超时、
+# 429 与临时 5xx；总时限覆盖重试与等待，避免无限拉长一次指令。
+MAX_ATTEMPTS = 2
+TOTAL_DEADLINE_SECONDS = 180
+RETRY_AFTER_MAX_SECONDS = 10
 
 API_FORMAT_CHAT_COMPLETIONS = "chat_completions"
 API_FORMAT_RESPONSES = "responses"
@@ -85,6 +91,10 @@ class AIClientTimeout(AIClientError):
 class AIClientAPIError(AIClientError):
     """API 返回错误"""
 
+    def __init__(self, message: str, user_message: str = "", status: int | None = None):
+        super().__init__(message, user_message)
+        self.status = status
+
 
 class AIClientIncomplete(AIClientError):
     """Responses API 明确返回 incomplete，正文不完整"""
@@ -96,6 +106,23 @@ class AIClientResponseFailed(AIClientError):
 
 class AIClientEmptyResponse(AIClientError):
     """请求成功但服务未返回可用正文"""
+
+
+def is_retryable_error(exc: Exception) -> bool:
+    """是否属于可重试类别：空正文、可恢复传输超时、429、临时 5xx。
+
+    鉴权、配置、额度耗尽、内容过滤与明确的失败状态都不重试。
+    """
+    if isinstance(exc, AIClientEmptyResponse):
+        return True
+    if isinstance(exc, AIClientTimeout):
+        return True
+    if isinstance(exc, AIClientAPIError):
+        if exc.status is None:
+            # 连接失败、连接被重置等传输错误，可重试一次。
+            return True
+        return exc.status == 429 or 500 <= exc.status <= 599
+    return False
 
 
 class AIClient:
@@ -192,24 +219,59 @@ class AIClient:
             payload["temperature"] = temperature
         return f"{self.base_url}/chat/completions", payload
 
+    @staticmethod
+    def _text_from_blocks(blocks) -> str:
+        """拼接最终文本块；推理、工具调用等非正文块一律忽略。"""
+        if isinstance(blocks, str):
+            return blocks
+        if not isinstance(blocks, list):
+            return ""
+        texts = []
+        for block in blocks:
+            if isinstance(block, str):
+                texts.append(block)
+                continue
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") not in {"text", "output_text"}:
+                continue
+            text = block.get("text")
+            if isinstance(text, str) and text:
+                texts.append(text)
+        return "\n".join(texts)
+
     def _extract_content(self, data: dict) -> str:
-        """从不同 API 格式的响应中提取最终文本。"""
+        """从不同 API 格式的响应中提取最终正文。
+
+        兼容 Chat Completions 的字符串与文本块数组；只取最终文本块，
+        reasoning、工具调用、拒答与明确截断的片段都不作为成稿。正文
+        为空时抛出 ValueError，由上层按空响应重试。
+        """
         if self.api_format == API_FORMAT_CHAT_COMPLETIONS:
-            content = data["choices"][0]["message"]["content"]
-            if not isinstance(content, str) or not content.strip():
+            choices = data.get("choices")
+            if not isinstance(choices, list) or not choices:
+                raise ValueError("Chat Completions 响应缺少 choices")
+            first = choices[0] if isinstance(choices[0], dict) else None
+            message = first.get("message") if first else None
+            if not isinstance(message, dict):
+                raise ValueError("Chat Completions 响应缺少 message")
+            content = self._text_from_blocks(message.get("content"))
+            if not content.strip():
                 raise ValueError("Chat Completions 响应正文为空")
             return content
 
         if self.api_format == API_FORMAT_ANTHROPIC_MESSAGES:
             text_parts = []
             for item in data.get("content") or []:
-                if isinstance(item, dict) and item.get("type") == "text":
-                    text = item.get("text")
-                    if isinstance(text, str) and text:
-                        text_parts.append(text)
-            if not text_parts:
+                if not isinstance(item, dict) or item.get("type") != "text":
+                    continue
+                text = item.get("text")
+                if isinstance(text, str) and text:
+                    text_parts.append(text)
+            content = "\n".join(text_parts).strip()
+            if not content:
                 raise ValueError("Anthropic Messages 响应中没有可用文本")
-            return "\n".join(text_parts)
+            return content
 
         # 部分兼容服务会直接返回 SDK 风格的 output_text。
         output_text = data.get("output_text")
@@ -220,18 +282,13 @@ class AIClient:
         for item in data.get("output") or []:
             if not isinstance(item, dict) or item.get("type") != "message":
                 continue
-            for content_item in item.get("content") or []:
-                if not isinstance(content_item, dict):
-                    continue
-                if content_item.get("type") not in {"output_text", "text"}:
-                    continue
-                text = content_item.get("text")
-                if isinstance(text, str) and text:
-                    text_parts.append(text)
-
-        if not text_parts:
+            text = self._text_from_blocks(item.get("content"))
+            if text.strip():
+                text_parts.append(text)
+        content = "\n".join(text_parts).strip()
+        if not content:
             raise ValueError("Responses API 响应中没有可用的文本输出")
-        return "\n".join(text_parts)
+        return content
 
     @staticmethod
     def _response_status(data: dict) -> str:
@@ -422,12 +479,13 @@ class AIClient:
             ),
         }
 
-    async def generate(self, prompt: str) -> dict:
+    async def generate(self, prompt: str, max_tokens: int | None = None) -> dict:
         """
         调用 AI 生成内容（通用方法）
 
         Args:
             prompt: 用户 prompt
+            max_tokens: 输出预算；为空时使用默认值（字数档位由调用方换算）
 
         Returns:
             {
@@ -440,11 +498,12 @@ class AIClient:
                 "truncated": bool
             }
         """
+        budget = max_tokens if isinstance(max_tokens, int) and max_tokens > 0 else MAX_TOKENS
         return await self._call_ai(
             system_prompt=SYSTEM_PROMPT,
             user_prompt=prompt,
             temperature=TEMPERATURE,
-            max_tokens=MAX_TOKENS,
+            max_tokens=budget,
         )
 
     async def summarize_search(self, game_name: str, raw_text: str, max_chars: int = 150) -> dict:
@@ -469,10 +528,55 @@ class AIClient:
             max_tokens=300,
         )
 
+    def _retry_wait_seconds(self, exc: Exception, deadline: float) -> float | None:
+        """重试前等待：遵守 Retry-After，并受总时限约束。"""
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            return None
+        retry_after = getattr(exc, "retry_after", None)
+        wait = 0.0
+        if isinstance(retry_after, (int, float)) and retry_after > 0:
+            wait = min(float(retry_after), RETRY_AFTER_MAX_SECONDS)
+        return min(wait, max(0.0, remaining - 1.0))
+
     async def _call_ai(self, system_prompt: str, user_prompt: str,
                        temperature: float = 0.8, max_tokens: int = 2048) -> dict:
+        """带一次重试的模型调用。
+
+        只对空正文、可恢复超时、429 与临时 5xx 重试一次；鉴权、配置、
+        额度、内容过滤与明确失败状态直接抛出。重试不改变频率额度，
+        而是复用同一次用户指令。
         """
-        底层 AI 调用
+        deadline = time.monotonic() + TOTAL_DEADLINE_SECONDS
+        last_error: Exception | None = None
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                return await self._call_ai_once(
+                    system_prompt, user_prompt, temperature, max_tokens
+                )
+            except AIClientError as exc:
+                last_error = exc
+                if attempt >= MAX_ATTEMPTS or not is_retryable_error(exc):
+                    raise
+                wait = self._retry_wait_seconds(exc, deadline)
+                if wait is None:
+                    logger.warning(
+                        "[小作文生成器] AI 重试超出总时限，放弃重试: %s",
+                        type(exc).__name__,
+                    )
+                    raise
+                logger.warning(
+                    "[小作文生成器] AI 调用失败（第 %s/%s 次，%s），%.1fs 后重试",
+                    attempt, MAX_ATTEMPTS, type(exc).__name__, wait,
+                )
+                if wait > 0:
+                    await asyncio.sleep(wait)
+        raise last_error or AIClientError("AI 调用失败")
+
+    async def _call_ai_once(self, system_prompt: str, user_prompt: str,
+                       temperature: float = 0.8, max_tokens: int = 2048) -> dict:
+        """
+        单次 AI 调用
         """
         if not self.is_configured:
             msg = "未配置 AI 模型信息（Base URL 或 API Key 为空）"
@@ -513,6 +617,17 @@ class AIClient:
             data = resp.json()
 
             self._check_response_status(data)
+            if self.api_format == API_FORMAT_CHAT_COMPLETIONS:
+                choices = data.get("choices")
+                first = choices[0] if isinstance(choices, list) and choices else None
+                if isinstance(first, dict):
+                    reason = first.get("finish_reason")
+                    if isinstance(reason, str) and reason.strip().lower() == "content_filter":
+                        raise AIClientAPIError(
+                            "AI 响应被内容过滤",
+                            "❌ AI 回答因内容安全过滤而中断，请调整输入后重试",
+                            status=400,
+                        )
             try:
                 content = self._extract_content(data)
             except ValueError as e:
@@ -582,10 +697,18 @@ class AIClient:
                 detail = "AI 服务端异常，请稍后重试"
             else:
                 detail = f"HTTP {status} 错误"
-            raise AIClientAPIError(
+            error = AIClientAPIError(
                 msg,
                 f"❌ AI 调用失败：{detail}",
+                status=status,
             )
+            if status == 429:
+                raw_retry_after = e.response.headers.get("Retry-After")
+                try:
+                    error.retry_after = float(str(raw_retry_after).strip())
+                except (TypeError, ValueError):
+                    error.retry_after = None
+            raise error
 
         except AIClientError:
             raise
@@ -599,6 +722,7 @@ class AIClient:
             raise AIClientAPIError(
                 msg,
                 "❌ 无法连接模型服务，请检查 Base URL、网络或服务状态",
+                status=None,
             )
 
         except Exception as e:

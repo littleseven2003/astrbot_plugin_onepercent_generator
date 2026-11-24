@@ -15,8 +15,37 @@ TRIGGERS = ("小作文", "我的百分之一")
 EXPERIENCE_MARKERS = ("经历：", "经历:")
 
 DEFAULT_WRITING_VARIANT = "warm"
-ARTICLE_TARGET_MIN_CHARS = 800
-ARTICLE_TARGET_MAX_CHARS = 1200
+# 后台字数档位：档位作为正文目标中值，实际按区间验收。
+ARTICLE_LENGTH_RANGES = {
+    500: (400, 600),
+    1000: (800, 1200),
+    1500: (1200, 1800),
+    2000: (1600, 2400),
+}
+DEFAULT_ARTICLE_LENGTH_LEVEL = 1000
+ARTICLE_TARGET_MIN_CHARS, ARTICLE_TARGET_MAX_CHARS = ARTICLE_LENGTH_RANGES[
+    DEFAULT_ARTICLE_LENGTH_LEVEL
+]
+
+
+def normalize_article_length_level(value) -> int:
+    """把后台档位归一到 500/1000/1500/2000，缺失或无效回退 1000。"""
+    try:
+        level = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_ARTICLE_LENGTH_LEVEL
+    return level if level in ARTICLE_LENGTH_RANGES else DEFAULT_ARTICLE_LENGTH_LEVEL
+
+
+def article_length_range(level) -> tuple[int, int]:
+    """档位对应的正文目标区间（按正文字符计）。"""
+    return ARTICLE_LENGTH_RANGES[normalize_article_length_level(level)]
+
+
+def article_output_tokens(level) -> int:
+    """档位对应的输出预算：给正文留足余量，再由后处理按正文计数。"""
+    _target_min, target_max = article_length_range(level)
+    return max(1024, min(8192, int(target_max * 1.6) + 400))
 GAME_REQUIRED_MESSAGE = (
     "请同时提供游戏名，例如：小作文 原神 经历：我玩了 20 小时。"
 )
@@ -300,9 +329,9 @@ def _experience_section(experience: str) -> tuple[str, str, str]:
 - 搜索素材只作客观游戏信息的参考，不得把素材里第三方玩家的故事写成用户自己的经历，也不得覆盖或扩写用户经历。
 - 素材不足或互相矛盾时，宁可写短、写泛，也不要给出具体的虚构游戏设定或事件断言。"""
         fields = """【输出格式】输出正文，并写下面三个前置字段行（游戏名称与“正文：”标签由程序固定，不要输出）：
-游戏当时发售平台：结合搜索素材与游戏常识写真实、合理的发售平台（如 PC / PS4 / PS5 / Xbox / Switch）；用户已经提供平台时保持用户说法。
-玩游戏的时间：结合游戏发售时间与正文故事写一个合理的游玩时期或时长，不能早于游戏发售；用户已经提供时间时保持用户说法。
-推荐人群（理由）：结合游戏类型与正文观点写具体理由。
+游戏当时发售平台：结合搜索素材与游戏常识写真实、合理的发售平台（如 PC / PS4 / PS5 / Xbox / Switch）；用户已经提供平台时保持用户说法。只写一行，简短交代。
+玩游戏的时间：结合游戏发售时间与正文故事写一个合理的游玩时期或时长，不能早于游戏发售；用户已经提供时间时保持用户说法。只写一行，简短交代。
+推荐人群（理由）：结合游戏类型与正文观点写具体理由。只写一行，简短，不写空泛赞美。
 正文以用户经历为主线，游戏介绍服务于故事，自然成段，不要写“游戏介绍：”“故事/感想：”这类小标题。"""
     else:
         experience_block = (
@@ -315,9 +344,9 @@ def _experience_section(experience: str) -> tuple[str, str, str]:
 - 素材不足或互相矛盾时，不写具体的第一人称事件，改为客观推荐、类型说明和适合人群。
 - 不要编造具体日期、现实身份或销量；游玩时间按发售时间写合理时期，不要输出占位值。"""
         fields = """【输出格式】输出正文，并写下面三个前置字段行（游戏名称与“正文：”标签由程序固定，不要输出）：
-游戏当时发售平台：结合搜索素材与游戏常识写真实、合理的发售平台；拿不准时写“多平台”。
-玩游戏的时间：结合游戏发售时间与正文故事写一个合理的游玩时期或时长，不能早于游戏发售。
-推荐人群（理由）：基于游戏类型与正文观点写具体理由。
+游戏当时发售平台：结合搜索素材与游戏常识写真实、合理的发售平台；拿不准时写“多平台”。只写一行，简短交代。
+玩游戏的时间：结合游戏发售时间与正文故事写一个合理的游玩时期或时长，不能早于游戏发售。只写一行，简短交代。
+推荐人群（理由）：基于游戏类型与正文观点写具体理由。只写一行，简短，不写空泛赞美。
 写自然的推荐草稿，客观但有具体细节；第一人称场景必须与素材一致，缺少可靠素材时不要写具体事件。"""
     return experience_block, boundaries, fields
 
@@ -344,6 +373,7 @@ def build_main_prompt(
     search_summary: str,
     experience: str = "",
     variant: str = DEFAULT_WRITING_VARIANT,
+    length_level: int = DEFAULT_ARTICLE_LENGTH_LEVEL,
 ) -> str:
     """组装主 Prompt。
 
@@ -361,6 +391,7 @@ def build_main_prompt(
     )
     experience_block, boundaries, fields = _experience_section(experience)
     search_block = _search_section(search_summary)
+    length_min, length_max = article_length_range(length_level)
 
     if experience:
         mode_line = (
@@ -440,13 +471,16 @@ def build_main_prompt(
 {boundaries}
 
 【篇幅目标】
-正文约 {ARTICLE_TARGET_MIN_CHARS}-{ARTICLE_TARGET_MAX_CHARS} 个中文字，这是产品目标。素材或经历不足时宁可写短，但不要用空话、重复形容词或机械排比凑字数。
+正文约 {length_min}-{length_max} 个中文字，这是产品目标。素材或经历不足时宁可写短，但不要用空话、重复形容词或机械排比凑字数。
 
 【帖子结构】：
 {structure}
 
 【写作要求】
 - 读起来像真人发帖：有具体的时间、地点、动作、犹豫或取舍，少用总结句和升华句
+- 正文第一段直接进入一个具体动作、失误或取舍，不写游戏简介，不写“这款游戏是……”“作为一款……”
+- 后面写当时怎么想、为什么换了做法、最后留下什么感受；允许补写符合玩法与背景的第一人称片段，但不能把搜索素材里的第三方经历写成用户自己的
+- 不写评测式分段（“画面/玩法/剧情/音乐”分块），不写总结升华段；结尾停在具体感受或一件小事上
 - 故事必须符合该游戏的类型与背景：恐怖写压迫与资源取舍，硬核射击写战术与失误代价，休闲经营写节奏与日常；不能出现类型矛盾
 - 演绎只补场景、动作和感受，不新增游戏机制、数值、剧情、版本或销量
 - 避免 AIGC 腔：不要“总的来说/总而言之/值得一提的是/在这个游戏中/不禁让人”，不要每段都用同一句式，不要三段式排比

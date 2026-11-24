@@ -88,6 +88,54 @@ def _install_astrbot_stubs():
     sys.modules["astrbot.api.event"] = event_mod
     sys.modules["astrbot.api.star"] = star
 
+    # 消息组件 stub：只实现投递层用到的字段与构造。
+    core = types.ModuleType("astrbot.core")
+    message = types.ModuleType("astrbot.core.message")
+    components = types.ModuleType("astrbot.core.message.components")
+
+    class Plain:
+        def __init__(self, text, **kwargs):
+            self.text = text
+
+    class Image:
+        def __init__(self, file=None, **kwargs):
+            self.file = file
+
+        @staticmethod
+        def fromBytes(data):
+            return Image(file=f"bytes:{len(data)}")
+
+    class Node:
+        def __init__(self, content, name="", uin="", **kwargs):
+            self.content = list(content)
+            self.name = name
+            self.uin = uin
+
+    class Nodes:
+        def __init__(self, nodes, **kwargs):
+            self.nodes = list(nodes)
+
+    components.Plain = Plain
+    components.Image = Image
+    components.Node = Node
+    components.Nodes = Nodes
+
+    result_mod = types.ModuleType("astrbot.core.message.message_event_result")
+
+    class MessageChain:
+        def __init__(self, chain):
+            self.chain = list(chain)
+
+    result_mod.MessageChain = MessageChain
+    message.components = components
+    message.message_event_result = result_mod
+    core.message = message
+    astrbot.core = core
+    sys.modules["astrbot.core"] = core
+    sys.modules["astrbot.core.message"] = message
+    sys.modules["astrbot.core.message.components"] = components
+    sys.modules["astrbot.core.message.message_event_result"] = result_mod
+
 
 _install_astrbot_stubs()
 
@@ -101,10 +149,13 @@ class FakeContext:
 
 
 class FakeEvent:
-    def __init__(self, text="小作文 测试游戏"):
+    def __init__(self, text="小作文 测试游戏", platform=""):
         self.message_str = text
         self.unified_msg_origin = "webchat:test"
         self.stopped = False
+        self.platform = platform
+        self.sent = []
+        self.send_error = None
 
     def get_sender_id(self):
         return "user1"
@@ -115,8 +166,22 @@ class FakeEvent:
     def get_sender_name(self):
         return "tester"
 
+    def get_platform_name(self):
+        return self.platform
+
+    def get_self_id(self):
+        return "10000"
+
     def plain_result(self, text):
         return {"type": "plain", "text": text}
+
+    def chain_result(self, chain):
+        return {"type": "chain", "chain": chain}
+
+    async def send(self, chain):
+        if self.send_error is not None:
+            raise self.send_error
+        self.sent.append(chain)
 
     def stop_event(self):
         self.stopped = True
@@ -136,6 +201,7 @@ class FakeAIClient:
         self.generate_truncated = generate_truncated
         self.prompts = []
         self.summarize_calls = []
+        self.max_tokens = []
 
     async def summarize_search(self, game_name, raw_text, max_chars=150):
         self.summarize_calls.append({
@@ -147,8 +213,9 @@ class FakeAIClient:
             raise self.summarize_error
         return {"content": self.summarize_text}
 
-    async def generate(self, prompt):
+    async def generate(self, prompt, max_tokens=None):
         self.prompts.append(prompt)
+        self.max_tokens.append(max_tokens)
         return {
             "content": self.generate_content,
             "model": "mock-model",
@@ -229,6 +296,7 @@ def make_plugin(search_result=None, diagnostic=None):
         "preset_games": ["测试游戏"],
         "whitelist_umos": [],
         "show_generation_stats": False,
+        "article_length_level": 1000,
     }
     plugin = OnePercentGenerator(FakeContext(), config)
     plugin.search_service = FakeSearchService(search_result, diagnostic)
@@ -278,6 +346,38 @@ class MainPipelineTests(unittest.IsolatedAsyncioTestCase):
         event = event or FakeEvent()
         messages = [item async for item in plugin.on_message(event)]
         return event, messages
+
+    async def test_length_level_drives_prompt_and_output_budget(self):
+        from astrbot_plugin_onepercent_generator.prompt import (
+            article_output_tokens,
+        )
+
+        plugin = make_plugin(search_result())
+        plugin.article_length_level = 2000
+        fake_ai = FakeAIClient()
+        plugin.ai_client = fake_ai
+
+        await self._run(plugin)
+
+        self.assertIn("1600-2400", fake_ai.prompts[0])
+        self.assertEqual(fake_ai.max_tokens, [article_output_tokens(2000)])
+
+    async def test_invalid_length_level_config_falls_back_to_1000(self):
+        config = {
+            "ai_config": {
+                "base_url": "http://127.0.0.1:9/v1",
+                "api_key": "test-key",
+                "model": "mock-model",
+            },
+            "search_config": {"enabled": False, "mode": "off"},
+            "rate_limit": {},
+            "preset_games": ["测试游戏"],
+            "whitelist_umos": [],
+            "show_generation_stats": False,
+            "article_length_level": 777,
+        }
+        plugin = OnePercentGenerator(FakeContext(), config)
+        self.assertEqual(plugin.article_length_level, 1000)
 
     async def test_experience_reaches_prompt_with_search_platform(self):
         result = search_result(count=2)
@@ -403,31 +503,22 @@ class MainPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(event.stopped)
         self.assertTrue(messages)
 
-    async def test_final_message_has_no_release_prompt_even_when_truncated(self):
-        body = (
-            "发售平台：PC\n"
-            "游玩时间：20 小时\n"
-            "推荐人群及理由：喜欢农场经营的人。\n"
-            "游戏介绍：农场经营游戏。\n"
-            "故事/感想：我玩了 20 小时，喜欢钓鱼。"
-        )
+    async def test_truncated_output_is_reported_as_failure(self):
+        # 明确截断（finish_reason=length）按失败处理：不把半截稿当成品。
+        body = "发售平台：PC\n游玩时间：20 小时\n正文段落。"
         plugin = make_plugin(search_result())
         fake_ai = FakeAIClient(
             generate_content=body, generate_truncated=True
         )
         plugin.ai_client = fake_ai
-        event = FakeEvent("小作文 星露谷物语 经历：我玩了 20 小时，喜欢钓鱼。")
+        event = FakeEvent("小作文 星露谷物语")
 
         _, messages = await self._run(plugin, event)
 
-        final = [
-            m["text"] for m in messages
-            if m["text"].startswith("【我的百分之一】")
-        ][0]
-        self.assertIn("【我的百分之一】+【星露谷物语】", final)
-        self.assertNotIn("发布前提示", final)
-        self.assertNotIn("模型输出达到长度上限", final)
-        self.assertNotIn("补充方式", final)
+        texts = [m["text"] for m in messages]
+        self.assertFalse(any(t.startswith("【我的百分之一】") for t in texts))
+        self.assertTrue(any("截断" in t for t in texts))
+        self.assertTrue(event.stopped)
 
     async def test_short_article_has_no_supplement_prompt(self):
         plugin = make_plugin(search_result())
@@ -612,41 +703,35 @@ class MainPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Xbox Series X", final)
         self.assertNotIn("模型写的理由", final)
 
-    async def test_summary_budget_applied_to_generate_prompt(self):
+    async def test_legacy_summarize_config_still_calls_model_once(self):
+        # 旧配置保存过 summarize_enabled=true，也只走素材直传：
+        # 一次指令只调用一次写作模型，不再有 AI 汇总。
         plugin = make_plugin(search_result())
         fake_ai = FakeAIClient(summarize_text="AI" * 200)
         plugin.ai_client = fake_ai
+        self.assertFalse(hasattr(plugin, "search_summarize_enabled"))
 
         event, messages = await self._run(plugin)
 
-        self.assertEqual(len(fake_ai.summarize_calls), 1)
+        self.assertEqual(fake_ai.summarize_calls, [])
         self.assertEqual(len(fake_ai.prompts), 1)
-        expected = ("AI" * 200)[:40]
-        prompt = fake_ai.prompts[0]
-        self.assertIn(expected, prompt)
-        self.assertNotIn("AI" * 200, prompt)
-        digest = _extract_search_digest(prompt)
-        self.assertLessEqual(len(digest), 40)
+        self.assertIn("T0", fake_ai.prompts[0])
+        self.assertIn("T1", fake_ai.prompts[0])
         self.assertTrue(event.stopped)
-        self.assertTrue(any(
-            m["text"].startswith("【我的百分之一】+【测试游戏】")
-            for m in messages
-        ))
 
-    async def test_summarize_failure_rebuilds_structured_summary(self):
-        plugin = make_plugin(search_result())
-        plugin.search_summarize_max_chars = 120
-        fake_ai = FakeAIClient(
-            summarize_error=AIClientError("summary failed", "汇总失败")
-        )
+
+    async def test_material_direct_prompt_keeps_sources(self):
+        plugin = make_plugin(search_result(count=3))
+        fake_ai = FakeAIClient()
         plugin.ai_client = fake_ai
 
         await self._run(plugin)
 
         prompt = fake_ai.prompts[0]
-        self.assertIn("T0", prompt)
-        self.assertIn("T1", prompt)
-        self.assertNotIn("RAW" * 200, prompt)
+        for tag in ("T0", "T1", "T2"):
+            self.assertIn(tag, prompt)
+        self.assertEqual(fake_ai.summarize_calls, [])
+
 
     async def test_summarize_disabled_rebuilds_structured_summary(self):
         plugin = make_plugin(search_result())
@@ -771,35 +856,34 @@ class MainPipelineTests(unittest.IsolatedAsyncioTestCase):
         digest = _extract_search_digest(prompt)
         self.assertLessEqual(len(digest), 600)
 
-    async def test_summarize_empty_content_rebuilds_structured_summary(self):
+    async def test_each_command_uses_single_model_call(self):
         plugin = make_plugin(search_result())
-        plugin.search_summarize_max_chars = 120
-        fake_ai = FakeAIClient(summarize_text="")
+        fake_ai = FakeAIClient()
         plugin.ai_client = fake_ai
 
         await self._run(plugin)
 
-        self.assertEqual(len(fake_ai.summarize_calls), 1)
-        self.assertIn("T0", fake_ai.prompts[0])
-        self.assertIn("T1", fake_ai.prompts[0])
+        self.assertEqual(len(fake_ai.prompts), 1)
+        self.assertEqual(fake_ai.summarize_calls, [])
 
-    async def test_summary_input_capped_before_ai_summarize(self):
+
+    async def test_material_budget_still_caps_prompt(self):
         result = search_result(summary="R" * 2000)
         result["results"][0]["snippet"] = "R" * 2000
         result["results"][1]["snippet"] = "R" * 2000
         plugin = make_plugin(result)
-        plugin.search_summary_input_max_chars = 120
-        fake_ai = FakeAIClient(summarize_text="AI" * 200)
+        fake_ai = FakeAIClient()
         plugin.ai_client = fake_ai
 
         await self._run(plugin)
 
-        self.assertEqual(len(fake_ai.summarize_calls), 1)
-        self.assertLessEqual(
-            len(fake_ai.summarize_calls[0]["raw_text"]), 120
-        )
+        prompt = fake_ai.prompts[0]
+        digest = _extract_search_digest(prompt)
+        self.assertLessEqual(len(digest), plugin.search_material_max_chars)
+        self.assertNotIn("R" * 2000, prompt)
 
-    async def test_generation_stats_show_partial_source(self):
+
+    async def test_generation_stats_have_exactly_seven_lines(self):
         result = search_result(count=1)
         result["partial"] = True
         result["partial_failures"] = [{
@@ -807,18 +891,25 @@ class MainPipelineTests(unittest.IsolatedAsyncioTestCase):
             "status": "timeout",
             "reason": "timeout",
         }]
-        result["cleanup_incomplete"] = True
         plugin = make_plugin(result)
         plugin.show_generation_stats = True
-        plugin.ai_client = FakeAIClient(summarize_text="AI" * 200)
+        plugin.ai_client = FakeAIClient()
 
         _, messages = await self._run(plugin)
 
-        stats = [m["text"] for m in messages if "本次生成信息" in m["text"]]
+        stats = [m["text"] for m in messages if "调用者：" in m["text"]]
         self.assertEqual(len(stats), 1)
-        self.assertIn("搜索部分可用：是", stats[0])
-        self.assertIn("部分失败来源：百度（超时）", stats[0])
-        self.assertIn("搜索清理：未完成", stats[0])
+        lines = stats[0].split("\n")
+        self.assertEqual(len(lines), 7)
+        for line, label in zip(lines, (
+            "调用者：", "选定游戏：", "生成模型：", "Token消耗：",
+            "搜索服务：", "搜索条目：", "限制窗口：",
+        )):
+            self.assertTrue(line.startswith(label), line)
+        self.assertIn("搜索条目：1", stats[0])
+        self.assertNotIn("搜索部分可用", stats[0])
+        self.assertNotIn("本次生成信息", stats[0])
+
 
     async def test_generation_stats_distinguish_all_failed(self):
         failed = {
@@ -835,15 +926,14 @@ class MainPipelineTests(unittest.IsolatedAsyncioTestCase):
         }
         plugin = make_plugin(failed)
         plugin.show_generation_stats = True
-        fake_ai = FakeAIClient(summarize_text="")
-        plugin.ai_client = fake_ai
+        plugin.ai_client = FakeAIClient()
 
         _, messages = await self._run(plugin)
 
-        stats = [m["text"] for m in messages if "本次生成信息" in m["text"]][0]
-        self.assertIn("搜索状态：全部候选后端失败", stats)
-        self.assertIn("搜索降级：否（全部失败）", stats)
-        self.assertIn("搜索失败原因：astrbot_call_contract_unverified", stats)
+        stats = [m["text"] for m in messages if "调用者：" in m["text"]][0]
+        self.assertIn("搜索服务：未使用", stats)
+        self.assertIn("搜索条目：0", stats)
+
 
     async def test_generation_stats_distinguish_search_disabled(self):
         disabled = {
@@ -860,27 +950,27 @@ class MainPipelineTests(unittest.IsolatedAsyncioTestCase):
         }
         plugin = make_plugin(disabled)
         plugin.show_generation_stats = True
-        fake_ai = FakeAIClient(summarize_text="")
-        plugin.ai_client = fake_ai
+        plugin.ai_client = FakeAIClient()
 
         _, messages = await self._run(plugin)
 
-        stats = [m["text"] for m in messages if "本次生成信息" in m["text"]][0]
-        self.assertIn("搜索状态：未调用（搜索关闭）", stats)
-        self.assertIn("搜索降级：未调用（搜索关闭）", stats)
+        stats = [m["text"] for m in messages if "调用者：" in m["text"]][0]
+        self.assertIn("搜索服务：未使用", stats)
+        self.assertIn("搜索条目：0", stats)
+
 
     async def test_generation_stats_show_backend_and_degraded(self):
         plugin = make_plugin(search_result(count=2))
         plugin.show_generation_stats = True
-        plugin.ai_client = FakeAIClient(summarize_text="AI" * 200)
+        plugin.ai_client = FakeAIClient()
 
         _, messages = await self._run(plugin)
 
-        stats = [m["text"] for m in messages if "本次生成信息" in m["text"]]
+        stats = [m["text"] for m in messages if "调用者：" in m["text"]]
         self.assertEqual(len(stats), 1)
-        self.assertIn("搜索后端：Tavily API", stats[0])
-        self.assertIn("搜索降级：是", stats[0])
-        self.assertIn("有效结果：2", stats[0])
+        self.assertIn("搜索服务：Tavily API", stats[0])
+        self.assertIn("搜索条目：2", stats[0])
+
 
     async def test_admin_search_failure_message(self):
         diagnostic = {
@@ -928,3 +1018,153 @@ class MainPipelineTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ForwardDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    """投递层：QQ 四节点合并转发与各平台降级。"""
+
+    async def _run(self, plugin, event):
+        return [item async for item in plugin.on_message(event)]
+
+    def _plugin(self, cover=b"IMG", content=None):
+        plugin = make_plugin(search_result(count=2))
+        plugin.show_generation_stats = True
+        plugin.ai_client = FakeAIClient(
+            generate_content=content or (
+                "游戏当时发售平台：PC\n"
+                "玩游戏的时间：去年暑假\n"
+                "推荐人群（理由）：喜欢探索的人\n"
+                "正文：第一段故事。"
+            )
+        )
+
+        async def fetch(name):
+            return cover
+
+        plugin.cover_fetcher = fetch
+        return plugin
+
+    async def test_long_article_splits_for_plain_fallback(self):
+        long_body = "正文：第一段。" + "这是一段很长的故事。" * 300
+        plugin = self._plugin(content=(
+            "游戏当时发售平台：PC\n玩游戏的时间：去年\n"
+            "推荐人群（理由）：喜欢的人\n" + long_body
+        ))
+        event = FakeEvent("小作文 测试游戏", platform="webchat")
+
+        messages = await self._run(plugin, event)
+
+        texts = [m["text"] for m in messages if m["type"] == "plain"]
+        # 第一条是进度提示，其余是拆段后的帖文。
+        article_chunks = texts[1:]
+        self.assertGreater(len(article_chunks), 1)
+        for chunk in article_chunks:
+            self.assertLessEqual(len(chunk), 1800)
+        self.assertTrue(article_chunks[0].startswith("【我的百分之一】"))
+        self.assertIn("第一段", "".join(article_chunks))
+
+    async def test_three_writing_modes_keep_template(self):
+        cases = (
+            ("小作文 原神 经历：我在湖边钓了一下午鱼。", "原神"),
+            ("小作文 艾尔登法环", "艾尔登法环"),
+            ("小作文 冷门小游戏", "冷门小游戏"),
+        )
+        for text, game in cases:
+            with self.subTest(text=text):
+                plugin = make_plugin(search_result(count=1))
+                plugin.ai_client = FakeAIClient()
+                event = FakeEvent(text)
+
+                messages = await self._run(plugin, event)
+
+                article = [
+                    m["text"] for m in messages
+                    if m["text"].startswith("【我的百分之一】")
+                ][0]
+                self.assertIn(f"【我的百分之一】+【{game}】", article)
+                self.assertIn(
+                    "https://www.taptap.cn/moment/371075389700702390", article
+                )
+                self.assertIn(
+                    "（这个需要加，省得新玩家不知道是啥情况）", article
+                )
+                for label in (
+                    "游戏名称：", "游戏当时发售平台：", "玩游戏的时间：",
+                    "推荐人群（理由）：", "正文：",
+                ):
+                    self.assertIn(label, article)
+                self.assertNotIn("【请补充", article)
+
+    async def test_qq_forward_builds_four_nodes(self):
+        plugin = self._plugin()
+        event = FakeEvent("小作文 原神", platform="aiocqhttp")
+
+        messages = await self._run(plugin, event)
+
+        # 先发进度提示，再发合并转发。
+        self.assertEqual(len(messages), 1)
+        self.assertIn("正在为《原神》生成小作文", messages[0]["text"])
+        self.assertEqual(len(event.sent), 1)
+        nodes = event.sent[0].chain[0].nodes
+        self.assertEqual(len(nodes), 4)
+        self.assertEqual(
+            nodes[0].content[0].text, "【我的百分之一】+【原神】"
+        )
+        self.assertTrue(nodes[1].content[0].file.startswith("bytes:"))
+        post = nodes[2].content[0].text
+        self.assertIn("https://www.taptap.cn/moment/371075389700702390", post)
+        self.assertIn("（这个需要加，省得新玩家不知道是啥情况）", post)
+        self.assertIn("正文：第一段故事。", post)
+        self.assertNotIn("【我的百分之一】+【原神】", post)
+        self.assertEqual(len(nodes[3].content[0].text.split("\n")), 7)
+        self.assertTrue(event.stopped)
+
+    async def test_forward_missing_cover_shows_placeholder(self):
+        plugin = self._plugin(cover=None)
+        event = FakeEvent("小作文 测试游戏", platform="aiocqhttp")
+
+        await self._run(plugin, event)
+
+        nodes = event.sent[0].chain[0].nodes
+        self.assertEqual(nodes[1].content[0].text, "配图暂不可用")
+
+    async def test_non_qq_falls_back_to_plain_messages(self):
+        plugin = self._plugin()
+        event = FakeEvent("小作文 测试游戏", platform="webchat")
+
+        messages = await self._run(plugin, event)
+
+        self.assertEqual(len(event.sent), 0)
+        article = [m for m in messages if "【我的百分之一】" in m.get("text", "")][0]
+        self.assertEqual(article["type"], "plain")
+        self.assertIn("【我的百分之一】+【测试游戏】", article["text"])
+        self.assertIn("正文：第一段故事。", article["text"])
+        image_chunks = [m for m in messages if m["type"] == "chain"]
+        self.assertEqual(len(image_chunks), 1)
+        last = messages[-1]
+        self.assertEqual(last["type"], "plain")
+        self.assertEqual(len(last["text"].split("\n")), 7)
+
+    async def test_unsupported_forward_error_falls_back(self):
+        plugin = self._plugin()
+        event = FakeEvent("小作文 测试游戏", platform="aiocqhttp")
+        event.send_error = Exception("action not supported by adapter")
+
+        messages = await self._run(plugin, event)
+
+        self.assertTrue(any(
+            m["type"] == "plain" and "【我的百分之一】" in m["text"]
+            for m in messages
+        ))
+
+    async def test_unknown_forward_error_does_not_resend_full_text(self):
+        plugin = self._plugin()
+        event = FakeEvent("小作文 测试游戏", platform="aiocqhttp")
+        event.send_error = RuntimeError("socket closed")
+
+        messages = await self._run(plugin, event)
+
+        self.assertEqual(len(messages), 2)
+        self.assertIn("正在为《测试游戏》生成小作文", messages[0]["text"])
+        self.assertNotIn("【我的百分之一】", messages[1]["text"])
+        self.assertIn("未重复投递全文", messages[1]["text"])
