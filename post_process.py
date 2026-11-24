@@ -869,13 +869,13 @@ def extract_launch_platform(facts: str) -> str:
     PS5 是后续移植，不算首发平台。
     """
     text = str(facts or "")
-    reference_date = extract_release_date(text)
     for pattern in _LAUNCH_PLATFORM_PATTERNS:
         for match in pattern.finditer(text):
             candidate = _normalize_platform_text(match.group(1))
             # 「不包括 / 不含 / 非」是排除说法，不能当首发依据，继续找正例。
             if _PLATFORM_NEGATION_RE.match(candidate):
                 continue
+            reference_date = _launch_reference_date(text, match.start())
             found = _platforms_in_list(candidate, reference_date)
             if found:
                 return " / ".join(found)
@@ -892,6 +892,62 @@ def _iter_date_parts(text: str):
                 int(match.group(2)) if match.group(2) else None,
                 int(match.group(3)) if match.group(3) else None,
             )
+
+
+def _sentence_bounds(text: str, position: int) -> tuple[int, int]:
+    """返回包含 `position` 的句子边界（按句号/分号/换行切分）。"""
+    start = 0
+    for match in re.finditer(r"[。；;\n]", text):
+        end = match.start()
+        if start <= position <= end:
+            return start, end
+        start = match.end()
+    return start, len(text)
+
+
+def _clause_bounds(text: str, start: int, end: int, position: int) -> tuple[int, int]:
+    """返回包含 `position` 的分句边界；括号内的逗号不切分。"""
+    depth = 0
+    clause_start = start
+    for index in range(start, end):
+        char = text[index]
+        if char in "（(":
+            depth += 1
+        elif char in "）)":
+            depth = max(0, depth - 1)
+        elif char in "，,、;" and depth == 0:
+            if clause_start <= position <= index:
+                return clause_start, index
+            clause_start = index + 1
+    return clause_start, end
+
+
+def _launch_reference_date(
+    text: str, position: int
+) -> tuple[int, int | None, int | None] | None:
+    """取本作首发短语所在分句的日期作为比较基准。
+
+    同一分句有多个日期时优先精度更高的（年-月-日 > 年-月 > 年）；分句
+    没有日期时退回同句最近的日期。这样前作发售日、预告片日期不会顶替
+    本作首发日，粗粒度年份也不会压过完整首发日期。
+    """
+    start, end = _sentence_bounds(text, position)
+    clause_start, clause_end = _clause_bounds(text, start, end, position)
+    candidates = list(_iter_date_parts(text[clause_start:clause_end]))
+    offset = clause_start
+    if not candidates:
+        candidates = list(_iter_date_parts(text[start:end]))
+        offset = start
+        if not candidates:
+            return None
+
+    def score(item):
+        item_position, _year, month, day = item
+        precision = 3 if day is not None else 2 if month is not None else 1
+        return (-precision, abs(offset + item_position - position))
+
+    best = min(candidates, key=score)
+    return best[1], best[2], best[3]
 
 
 def extract_release_date(facts: str) -> tuple[int, int | None, int | None] | None:
