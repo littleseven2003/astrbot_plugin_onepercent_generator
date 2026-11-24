@@ -906,7 +906,11 @@ def _sentence_bounds(text: str, position: int) -> tuple[int, int]:
 
 
 def _clause_bounds(text: str, start: int, end: int, position: int) -> tuple[int, int]:
-    """返回包含 `position` 的分句边界；括号内的逗号不切分。"""
+    """返回包含 `position` 的分句边界。
+
+    只按逗号/分号切分；顿号是平台列表分隔符，不作为分句边界；括号内
+    的逗号也不切分。
+    """
     depth = 0
     clause_start = start
     for index in range(start, end):
@@ -915,11 +919,32 @@ def _clause_bounds(text: str, start: int, end: int, position: int) -> tuple[int,
             depth += 1
         elif char in "）)":
             depth = max(0, depth - 1)
-        elif char in "，,、;" and depth == 0:
+        elif char in "，,;" and depth == 0:
             if clause_start <= position <= index:
                 return clause_start, index
             clause_start = index + 1
     return clause_start, end
+
+
+def _mask_parentheticals(text: str) -> str:
+    """把括号内容替换为等长空格，字符位置保持不变。"""
+    return _PLATFORM_PAREN_RE.sub(lambda match: " " * len(match.group(0)), text)
+
+
+def _iter_parentheticals(text: str):
+    for match in _PLATFORM_PAREN_RE.finditer(text):
+        yield match.start(), match.end(), match.group(1)
+
+
+def _parenthetical_is_launch_note(note_text: str) -> bool:
+    """括号注记是否说明本作同步首发（其日期可作为首发基准）。"""
+    if _CLAUSE_NEGATION_RE.search(note_text):
+        return False
+    if _PLATFORM_PORT_TARGET_RE.search(note_text):
+        return False
+    if _PLATFORM_RELATIVE_DELAY_RE.search(note_text):
+        return False
+    return bool(_PLATFORM_SYNC_NOTE_RE.search(note_text))
 
 
 def _launch_reference_date(
@@ -927,16 +952,36 @@ def _launch_reference_date(
 ) -> tuple[int, int | None, int | None] | None:
     """取本作首发短语所在分句的日期作为比较基准。
 
-    同一分句有多个日期时优先精度更高的（年-月-日 > 年-月 > 年）；分句
-    没有日期时退回同句最近的日期。这样前作发售日、预告片日期不会顶替
-    本作首发日，粗粒度年份也不会压过完整首发日期。
+    分句内先忽略括号内容取日期，避免括号里的移植/上线日顶替本作首发日；
+    括号注记若是「同步发售」这类本作首发说明，其日期仍计入。分句没有
+    日期时退回同句最近的日期。多个日期按精度优先（年-月-日 > 年-月 >
+    年），同精度取离首发短语最近的。
     """
     start, end = _sentence_bounds(text, position)
     clause_start, clause_end = _clause_bounds(text, start, end, position)
-    candidates = list(_iter_date_parts(text[clause_start:clause_end]))
+    clause_text = text[clause_start:clause_end]
+    candidates = [
+        (clause_start + item_position, year, month, day)
+        for item_position, year, month, day in _iter_date_parts(
+            _mask_parentheticals(clause_text)
+        )
+    ]
+    for paren_start, _paren_end, note_text in _iter_parentheticals(clause_text):
+        if not _parenthetical_is_launch_note(note_text):
+            continue
+        for item_position, year, month, day in _iter_date_parts(note_text):
+            candidates.append(
+                (clause_start + paren_start + item_position, year, month, day)
+            )
     offset = clause_start
     if not candidates:
-        candidates = list(_iter_date_parts(text[start:end]))
+        sentence_text = text[start:end]
+        candidates = [
+            (start + item_position, year, month, day)
+            for item_position, year, month, day in _iter_date_parts(
+                _mask_parentheticals(sentence_text)
+            )
+        ]
         offset = start
         if not candidates:
             return None
