@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 """封面解析与下载限制测试：不发真实网络请求。"""
 
+import io
 import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+from PIL import Image
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR.parent))
@@ -17,9 +20,15 @@ from astrbot_plugin_onepercent_generator.cover_image import (  # noqa: E402
     normalize_game_name,
 )
 
-# 真实图像魔数：下载校验要求正文确为图片，不能用 b"img" 之类的假阳性。
-IMG_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
-IMG_JPEG = b"\xff\xd8\xff" + b"\x00" * 16
+# 真实可解码图像：下载校验用 Pillow 实际解码，不能用 b"img" 或仅签名填充。
+def _make_image(fmt):
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (20, 40, 60)).save(buf, format=fmt)
+    return buf.getvalue()
+
+
+IMG_PNG = _make_image("PNG")
+IMG_JPEG = _make_image("JPEG")
 
 
 class FakeResponse:
@@ -121,6 +130,14 @@ class CoverDownloadTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await download_cover("原神", client=client), IMG_JPEG)
         self.assertEqual(len(client.calls), 2)
+
+    async def test_rejects_signature_only_corrupt_image(self):
+        # 仅 PNG 签名 + 零填充：Pillow 拒绝解析，必须回落缺图。
+        fake = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        client = FakeClient([FakeResponse(
+            headers={"content-type": "image/png"}, content=fake
+        )])
+        self.assertIsNone(await download_cover("原神", client=client))
 
     async def test_rejects_fake_image_body(self):
         # Content-Type 声称 image/png，但正文不是真实图像：必须拒绝。

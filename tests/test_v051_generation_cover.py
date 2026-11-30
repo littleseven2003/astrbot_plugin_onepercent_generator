@@ -5,12 +5,16 @@
 不发真实网络请求。
 """
 
+import asyncio
+import io
 import sys
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
+from PIL import Image
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR.parent))
@@ -35,9 +39,15 @@ from astrbot_plugin_onepercent_generator.cover_image import (  # noqa: E402
 )
 from astrbot_plugin_onepercent_generator.model_service import ModelService  # noqa: E402
 
-# 真实图像魔数：下载校验要求正文确为图片。
-IMG_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
-IMG_JPEG = b"\xff\xd8\xff" + b"\x00" * 32
+# 真实可解码图像：下载校验用 Pillow 实际解码，签名+零填充不算。
+def _make_image(fmt):
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (20, 40, 60)).save(buf, format=fmt)
+    return buf.getvalue()
+
+
+IMG_PNG = _make_image("PNG")
+IMG_JPEG = _make_image("JPEG")
 
 
 # --------------------------------------------------------------------------
@@ -584,37 +594,91 @@ class SteamCoverTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertIsNone(await download_cover("Hades", client=client))
 
-    async def test_combined_deadline_aborts_before_download(self):
-        # 搜索与下载共用全程时限：搜索后已超时则不再继续下载。
-        clock = {"t": 0.0}
-        values = [0.0, 0.0, 100.0]
-        state = {"i": 0}
-
-        def fake_monotonic():
-            i = state["i"]
-            state["i"] = i + 1
-            return values[i] if i < len(values) else values[-1]
-
+    async def test_signature_only_corrupt_image_rejected(self):
+        fake = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
         client = _Client([
-            _search([{"type": "app", "name": "Hades", "id": 1145360}]),
+            _Resp(headers={"content-type": "image/png"}, content=fake),
         ])
-        original = cover_image.time.monotonic
-        cover_image.time.monotonic = fake_monotonic
+        self.assertIsNone(await download_cover("原神", client=client))
+
+    async def test_hard_deadline_cancels_slow_request(self):
+        class SlowClient:
+            def __init__(self):
+                self.cancelled = False
+
+            async def get(self, url):
+                try:
+                    await asyncio.sleep(0.300)
+                except asyncio.CancelledError:
+                    self.cancelled = True
+                    raise
+                return _Resp(headers={"content-type": "image/png"},
+                             content=IMG_PNG)
+
+        client = SlowClient()
+        original = cover_image.SEARCH_TOTAL_DEADLINE_SECONDS
+        cover_image.SEARCH_TOTAL_DEADLINE_SECONDS = 0.080
+        started = time.monotonic()
         try:
-            self.assertIsNone(await download_cover("Hades", client=client))
+            data = await download_cover("原神", client=client)
         finally:
-            cover_image.time.monotonic = original
-        # 搜索一次后即因总时限放弃，未继续 appdetails/下载。
-        self.assertEqual(len(client.calls), 1)
+            cover_image.SEARCH_TOTAL_DEADLINE_SECONDS = original
+        elapsed = time.monotonic() - started
+        self.assertIsNone(data)
+        self.assertTrue(client.cancelled)
+        self.assertLess(elapsed, 0.250)  # 远小于 0.300 的硬等，证明被取消
 
+    async def test_hard_deadline_cancels_streaming_read(self):
+        class SlowResp:
+            status_code = 200
+            headers = {"content-type": "image/png"}
 
-# --------------------------------------------------------------------------
-# QQ 第二节点：真实图像放图 / 缺图降级（固定夹具）
-# --------------------------------------------------------------------------
+            def __init__(self, holder):
+                self.holder = holder
+
+            async def aiter_bytes(self):
+                try:
+                    await asyncio.sleep(0.300)
+                except asyncio.CancelledError:
+                    self.holder["cancelled"] = True
+                    raise
+                yield IMG_PNG
+
+        class Ctx:
+            def __init__(self, resp):
+                self.resp = resp
+
+            async def __aenter__(self):
+                return self.resp
+
+            async def __aexit__(self, *args):
+                return False
+
+        holder = {"cancelled": False}
+
+        class StreamClient:
+            def stream(self, method, url):
+                return Ctx(SlowResp(holder))
+
+            async def get(self, url):
+                raise AssertionError("流式场景不应走 get")
+
+        original = cover_image.SEARCH_TOTAL_DEADLINE_SECONDS
+        cover_image.SEARCH_TOTAL_DEADLINE_SECONDS = 0.080
+        started = time.monotonic()
+        try:
+            data = await download_cover("原神", client=StreamClient())
+        finally:
+            cover_image.SEARCH_TOTAL_DEADLINE_SECONDS = original
+        elapsed = time.monotonic() - started
+        self.assertIsNone(data)
+        self.assertTrue(holder["cancelled"])
+        self.assertLess(elapsed, 0.250)
+
 class SecondNodeTests(unittest.IsolatedAsyncioTestCase):
     def _build(self, image_bytes):
         from tests.test_main_pipeline import (  # 安装 astrbot 组件替身
-            FakeAIClient, FakeEvent, make_plugin,
+            make_plugin,
         )
         from astrbot_plugin_onepercent_generator.message_delivery import (
             build_forward_nodes,

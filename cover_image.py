@@ -8,11 +8,18 @@ Steam 搜索、候选下载与跳转共用同一个 12s 全程时限。任一步
 返回 None，由投递层显示「配图暂不可用」，不影响正文发送。
 """
 
+import asyncio
+import io
 import logging
 import time
 from urllib.parse import urlparse
 
 import httpx
+
+try:  # AstrBot 自身依赖 Pillow；缺失时按“无法确认图像”处理，宁缺勿错。
+    from PIL import Image as _PILImage
+except Exception:  # pragma: no cover - 无 Pillow 环境
+    _PILImage = None
 
 logger = logging.getLogger("astrbot")
 
@@ -56,13 +63,15 @@ STEAM_SEARCH_MAX_ITEMS = 20
 # 固定封面、搜索、候选下载/跳转共用同一全程时限。
 SEARCH_TOTAL_DEADLINE_SECONDS = 12.0
 
-# 真实图像魔数：Content-Type 可能被伪装，必须校验正文确实是对应图片格式。
+# 真实图像魔数：先做廉价签名预筛；最终以 Pillow 解码为准。
 _IMAGE_SIGNATURES = (
     (b"\x89PNG\r\n\x1a\n", "png"),
     (b"\xff\xd8\xff", "jpeg"),
     (b"GIF87a", "gif"),
     (b"GIF89a", "gif"),
 )
+# 解码前先限制像素数，避免只签名合法但超大/炸弹图占用内存。
+MAX_IMAGE_PIXELS = 25_000_000
 
 
 def normalize_game_name(name: str) -> str:
@@ -94,17 +103,43 @@ def _is_allowed_url(url: str) -> bool:
     return parsed.scheme == "https" and parsed.hostname in ALLOWED_HOSTS
 
 
-def _looks_like_image(data: bytes) -> bool:
-    """按文件魔数确认是支持的图片格式（PNG/JPEG/GIF/WebP）。"""
+def _has_image_signature(data: bytes) -> bool:
+    """廉价签名预筛（不能证明可解码）。"""
     if not data:
         return False
     for signature, _name in _IMAGE_SIGNATURES:
         if data.startswith(signature):
             return True
-    # WebP: RIFF....WEBP
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return True
     return False
+
+
+def _is_decodable_image(data: bytes) -> bool:
+    """确认正文字节能被 Pillow 真正解码为图像，且像素数有界。
+
+    签名合法但只填零、截断或损坏的字节会被拒绝；无 Pillow 时按无法确认
+    图像处理（宁缺勿错，返回 False）。
+    """
+    if not _has_image_signature(data):
+        return False
+    if _PILImage is None:
+        logger.warning("[小作文生成器] 缺少 Pillow，无法确认图像可解码，按缺图处理")
+        return False
+    try:
+        with _PILImage.open(io.BytesIO(data)) as image:
+            width, height = image.size
+            if width <= 0 or height <= 0:
+                return False
+            if width * height > MAX_IMAGE_PIXELS:
+                return False
+            image.verify()
+        # verify() 后对象不可复用；再完整解码一次确认真实可用。
+        with _PILImage.open(io.BytesIO(data)) as image:
+            image.load()
+        return True
+    except Exception:
+        return False
 
 
 def _remaining(deadline: float) -> float:
@@ -305,10 +340,10 @@ async def _download_url(client, url: str, deadline: float) -> bytes | None:
             return None
         if not data:
             return None
-        if not _looks_like_image(data):
-            # Content-Type 声称是图片但正文不是真实图像：拒绝，避免把
-            # 伪装成 image/png 的文本塞进第二节点。
-            logger.warning("[小作文生成器] 封面正文不是真实图像，已拒绝")
+        if not _is_decodable_image(data):
+            # Content-Type/签名声称是图片但正文无法真正解码：拒绝，
+            # 避免把损坏或伪装的字节塞进第二节点。
+            logger.warning("[小作文生成器] 封面正文不是可解码图像，已拒绝")
             return None
         return data
     return None
@@ -317,8 +352,10 @@ async def _download_url(client, url: str, deadline: float) -> bytes | None:
 async def download_cover(game_name: str, client=None) -> bytes | None:
     """下载封面；预设缺失或下载失败时回退 Steam 官方同名本体封面。
 
-    固定封面、Steam 搜索、候选下载与跳转共用同一 12s 全程时限；任一步
-    失败或超时返回 None，由投递层显示「配图暂不可用」。
+    固定封面、Steam 搜索、appdetails、候选下载与跳转共用同一 12s 全程
+    硬时限：用 `asyncio.wait_for` 包住整条查询链，超时会取消进行中的请求
+    与流式读取（不是等返回后再标废）。任一步失败或超时返回 None，由投递
+    层显示「配图暂不可用」。
     """
     deadline = time.monotonic() + SEARCH_TOTAL_DEADLINE_SECONDS
     owns_client = client is None
@@ -326,7 +363,8 @@ async def download_cover(game_name: str, client=None) -> bytes | None:
         client = httpx.AsyncClient(
             timeout=SEARCH_TOTAL_DEADLINE_SECONDS, follow_redirects=False
         )
-    try:
+
+    async def _query() -> bytes | None:
         preset = cover_url_for(game_name)
         if preset:
             if not _is_allowed_url(preset):
@@ -353,6 +391,15 @@ async def download_cover(game_name: str, client=None) -> bytes | None:
                     type(exc).__name__,
                 )
                 return None
+        return None
+
+    try:
+        return await asyncio.wait_for(
+            _query(), timeout=SEARCH_TOTAL_DEADLINE_SECONDS
+        )
+    except (asyncio.TimeoutError, TimeoutError):
+        # 等待硬上限：取消进行中的请求/流式读取，按缺图返回。
+        logger.warning("[小作文生成器] 配图查询超出全程时限，已取消")
         return None
     finally:
         if owns_client:
