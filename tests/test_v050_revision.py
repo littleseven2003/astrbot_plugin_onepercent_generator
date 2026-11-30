@@ -389,18 +389,27 @@ class TruncationAndRefusalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls["count"], 1)
 
     async def test_anthropic_max_tokens_is_truncation(self):
+        # Anthropic stop_reason=max_tokens 属于输出上限截断：首次触发一次
+        # 统一重试并提高预算，第二次正常结束时返回正文。
+        calls = {"n": 0}
+
         async def handler(request):
-            return httpx.Response(
-                200, json=_anthropic_body("半截正文", stop_reason="max_tokens")
-            )
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return httpx.Response(
+                    200, json=_anthropic_body("半截正文", stop_reason="max_tokens")
+                )
+            return httpx.Response(200, json=_anthropic_body("完整正文"))
 
         client = self._client(handler, API_FORMAT_ANTHROPIC_MESSAGES)
         try:
             result = await client.generate("生成")
         finally:
             await client.close()
-        self.assertTrue(result["truncated"])
-        self.assertEqual(result["finish_reason"], "length")
+        self.assertEqual(result["content"], "完整正文")
+        self.assertFalse(result["truncated"])
+        self.assertEqual(result["attempts"], 2)
+        self.assertEqual(calls["n"], 2)
 
     async def test_explicit_refusal_text_is_not_retried(self):
         calls = {"count": 0}
@@ -764,8 +773,8 @@ class VersionSyncTests(unittest.TestCase):
     def test_plugin_register_matches_metadata(self):
         main_source = (PROJECT_DIR / "main.py").read_text(encoding="utf-8")
         metadata = (PROJECT_DIR / "metadata.yaml").read_text(encoding="utf-8")
-        self.assertIn('"0.5.0"', main_source)
-        self.assertIn("version: 0.5.0", metadata)
+        self.assertIn('"0.5.1"', main_source)
+        self.assertIn("version: 0.5.1", metadata)
 
 
 class ProtocolFinalOutputTests(unittest.IsolatedAsyncioTestCase):

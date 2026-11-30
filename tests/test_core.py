@@ -16,6 +16,7 @@ from astrbot_plugin_onepercent_generator.ai_client import (  # noqa: E402
     AIClient,
     AIClientAPIError,
     AIClientEmptyResponse,
+    AIClientIncomplete,
     AIClientNotConfigured,
 )
 from astrbot_plugin_onepercent_generator.post_process import (  # noqa: E402
@@ -413,7 +414,58 @@ class AIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["finish_reason"], "")
 
     async def test_chat_length_finish_marks_truncated(self):
+        # 首次 finish_reason=length 触发一次统一重试并提高输出预算；第二次
+        # 正常 stop 时返回正文，attempts=2，最终结果不再是截断。
+        calls = {"n": 0}
+
         async def handler(request):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "model": "chat-model",
+                        "choices": [{
+                            "message": {"content": "被截断的正文"},
+                            "finish_reason": "length",
+                        }],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "model": "chat-model",
+                    "choices": [{
+                        "message": {"content": "完整正文"},
+                        "finish_reason": "stop",
+                    }],
+                },
+            )
+
+        client = AIClient(
+            base_url="https://example.com/v1",
+            api_key="test-key",
+            model="configured-model",
+        )
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        )
+        try:
+            result = await client.generate("生成内容")
+        finally:
+            await client.close()
+
+        self.assertEqual(result["content"], "完整正文")
+        self.assertFalse(result["truncated"])
+        self.assertEqual(result["attempts"], 2)
+        self.assertEqual(calls["n"], 2)
+
+    async def test_chat_length_persistent_raises_incomplete(self):
+        # 两次都 finish_reason=length：正文不完整绝不投递，重试一次后抛出。
+        calls = {"n": 0}
+
+        async def handler(request):
+            calls["n"] += 1
             return httpx.Response(
                 200,
                 json={
@@ -434,12 +486,11 @@ class AIClientTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(handler)
         )
         try:
-            result = await client.generate("生成内容")
+            with self.assertRaises(AIClientIncomplete):
+                await client.generate("生成内容")
         finally:
             await client.close()
-
-        self.assertTrue(result["truncated"])
-        self.assertEqual(result["finish_reason"], "length")
+        self.assertEqual(calls["n"], 2)
 
     async def test_responses_request_and_response(self):
         async def handler(request):

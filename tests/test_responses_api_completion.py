@@ -184,7 +184,7 @@ class ResponsesStatusTests(unittest.IsolatedAsyncioTestCase):
                     await self._client(handler).generate("生成")
                 self.assertIn(expected, ctx.exception.user_message)
 
-    async def test_incomplete_is_not_retried(self):
+    async def test_max_output_tokens_truncation_retries_once(self):
         calls = {"n": 0}
 
         async def handler(request):
@@ -194,6 +194,24 @@ class ResponsesStatusTests(unittest.IsolatedAsyncioTestCase):
                 "incomplete_details": {"reason": "max_output_tokens"},
             })
 
+        # 明确的 max_output_tokens 属于输出上限截断，进入一次统一重试；
+        # 第二次仍截断后抛 AIClientIncomplete 子类，共调用两次。
+        with self.assertRaises(AIClientIncomplete):
+            await self._client(handler).generate("生成")
+
+        self.assertEqual(calls["n"], 2)
+
+    async def test_generic_incomplete_is_not_retried(self):
+        calls = {"n": 0}
+
+        async def handler(request):
+            calls["n"] += 1
+            return httpx.Response(200, json={
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_messages"},
+            })
+
+        # 泛化的 incomplete 不是输出上限截断，不重试。
         with self.assertRaises(AIClientIncomplete):
             await self._client(handler).generate("生成")
 

@@ -39,7 +39,7 @@ QQ 消息
 | `ai_client.py` | AI 请求、响应解析、截断/拒答识别、重试与总时限、连接复用及资源释放 |
 | `model_service.py` | AstrBot Provider 与手动模型的统一调用、输出预算和尝试级回调 |
 | `message_delivery.py` | QQ 四节点合并转发、普通消息降级与分段拼回 |
-| `cover_image.py` | 按游戏匹配官方封面，限制来源、跳转、大小与耗时 |
+| `cover_image.py` | 按游戏匹配官方封面：预设固定封面或 Steam 官方 Store Search 同名本体，限制来源、跳转、大小与耗时 |
 | `stats_store.py` | 请求、搜索、模型尝试与正文计数的本地统计 |
 | `search_service.py` | 搜索后端调度、超时、结果提取与合并 |
 | `prompt.py` | 经历输入解析、写作风格与提示词组装 |

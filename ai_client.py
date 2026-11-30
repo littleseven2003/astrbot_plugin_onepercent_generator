@@ -5,6 +5,7 @@ AI API 调用模块
 
 import asyncio
 import logging
+import math
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -25,6 +26,20 @@ MAX_ATTEMPTS = 2
 TOTAL_DEADLINE_SECONDS = 180
 # 重试必须给下一次调用留出最少时间；Retry-After 超过剩余预算时不重试。
 MIN_ATTEMPT_SECONDS = 5.0
+
+# 明确“达到输出上限”的截断只在一次统一重试里提高输出预算：以该档预算
+# 乘 1.5 向上取整，上限 8192，且绝不把初始预算降低。仅在无法调整预算的
+# 宿主改用同档下限的精简重写提示（不降低档位、不改配置）。
+OUTPUT_BUDGET_MULTIPLIER = 1.5
+MAX_OUTPUT_TOKENS_CAP = 8192
+
+
+def raised_output_budget(initial, cap: int = MAX_OUTPUT_TOKENS_CAP):
+    """截断重试用的更高输出预算；无法计算或已到上限时原样返回。"""
+    if not isinstance(initial, int) or isinstance(initial, bool) or initial <= 0:
+        return initial
+    target = int(math.ceil(initial * OUTPUT_BUDGET_MULTIPLIER))
+    return min(cap, max(initial, target))
 
 API_FORMAT_CHAT_COMPLETIONS = "chat_completions"
 API_FORMAT_RESPONSES = "responses"
@@ -134,6 +149,23 @@ class AIClientAPIError(AIClientError):
 class AIClientIncomplete(AIClientError):
     """Responses API 明确返回 incomplete，正文不完整"""
 
+    def __init__(self, message: str, user_message: str = "",
+                 termination_reason: str = "incomplete"):
+        super().__init__(message, user_message)
+        self.termination_reason = termination_reason
+
+
+class AIClientTruncated(AIClientIncomplete):
+    """明确达到输出上限（length / max_tokens / max_output_tokens）。
+
+    与泛化的 incomplete 区分：只有这类截断进入“一次统一重试”，并可在
+    可调预算的宿主上提高输出预算重试。已明确不完整的文本始终不投递。
+    """
+
+    def __init__(self, message: str, user_message: str = "",
+                 termination_reason: str = "max_output_tokens"):
+        super().__init__(message, user_message, termination_reason)
+
 
 class AIClientResponseFailed(AIClientError):
     """Responses API 返回 failed、取消或未完成等不可用状态"""
@@ -153,6 +185,10 @@ def is_retryable_error(exc: Exception) -> bool:
     鉴权、配置、额度耗尽、内容过滤与明确的失败状态都不重试。
     """
     if isinstance(exc, AIClientEmptyResponse):
+        return True
+    # 明确达到输出上限的截断允许一次统一重试；其余 incomplete（内容过滤、
+    # 暂停、通用未完成、context window）不重试。
+    if isinstance(exc, AIClientTruncated):
         return True
     if isinstance(exc, AIClientTimeout):
         return True
@@ -553,9 +589,19 @@ class AIClient:
             "[小作文生成器] Responses API 返回 incomplete，原因: %s",
             reason or "unknown",
         )
+        # 只有明确的 max_output_tokens 才算“输出上限截断”；content_filter、
+        # max_messages、steered 及未知原因都按泛化的 incomplete 处理，
+        # 不能误报为最大输出截断。
+        if reason == "max_output_tokens":
+            raise AIClientTruncated(
+                "Responses API incomplete (reason=max_output_tokens)",
+                user_message,
+                termination_reason="max_output_tokens",
+            )
         raise AIClientIncomplete(
             f"Responses API incomplete (reason={reason or 'unknown'})",
             user_message,
+            termination_reason=reason or "incomplete",
         )
 
     def _raise_response_failed(self, data: dict) -> None:
@@ -738,34 +784,62 @@ class AIClient:
                        request_id: str = "", on_attempt=None) -> dict:
         """带一次重试的模型调用。
 
-        只对空正文、可恢复超时、429 与临时 5xx 重试一次；鉴权、配置、
-        额度、内容过滤、明确拒答与明确失败状态直接抛出。重试不改变频率
-        额度，而是复用同一次用户指令；每次尝试都通过 on_attempt 记录。
+        只对空正文、可恢复超时、429、临时 5xx 以及明确的输出上限截断
+        （length / max_tokens / max_output_tokens）重试一次；鉴权、配置、
+        额度、内容过滤、明确拒答与明确失败状态直接抛出。输出上限截断在
+        可调预算的手动 API 上按 1.5 倍提高预算重试（不降低初始值，上限
+        8192）。重试不改变频率额度，而是复用同一次用户指令；每次尝试都
+        通过 on_attempt 记录终止原因、请求预算与恢复动作。
         """
         deadline = time.monotonic() + TOTAL_DEADLINE_SECONDS
         last_error: Exception | None = None
+        # 手动 API 三种协议都在请求体里显式发送输出预算，因此“可调预算”
+        # 能力确定；截断重试时按 1.5 倍提高预算（不降低初始值，上限 8192）。
+        current_max_tokens = max_tokens
         for attempt in range(1, MAX_ATTEMPTS + 1):
             started = time.monotonic()
             try:
                 result = await self._call_ai_once(
-                    system_prompt, user_prompt, temperature, max_tokens,
+                    system_prompt, user_prompt, temperature, current_max_tokens,
                     deadline=deadline,
                 )
             except AIClientError as exc:
                 last_error = exc
                 retryable = is_retryable_error(exc) and attempt < MAX_ATTEMPTS
                 wait = self._retry_wait_seconds(exc, deadline) if retryable else None
+                recovery_action = "none"
+                next_budget = current_max_tokens
+                if retryable and isinstance(exc, AIClientTruncated):
+                    next_budget = raised_output_budget(current_max_tokens)
+                    recovery_action = (
+                        "raise_budget" if next_budget != current_max_tokens
+                        else "none"
+                    )
                 await self._emit_attempt(on_attempt, {
                     "request_id": request_id,
                     "attempt": attempt,
                     "max_attempts": MAX_ATTEMPTS,
                     "status": "failed",
                     "error_category": type(exc).__name__,
+                    "termination_reason": getattr(
+                        exc, "termination_reason", ""
+                    ),
+                    "request_budget": current_max_tokens,
+                    "budget_capability": "budget_supported",
+                    "recovery_action": recovery_action,
                     "duration_ms": int((time.monotonic() - started) * 1000),
                     "will_retry": wait is not None,
                     "retry_after": getattr(exc, "retry_after", None),
                 })
                 if not retryable:
+                    if isinstance(exc, AIClientTruncated):
+                        logger.warning(
+                            "[小作文生成器] 输出上限截断已重试仍失败 "
+                            "(reach=%s, budget=%s)，建议用户降低一档或检查 "
+                            "Provider 输出上限",
+                            getattr(exc, "termination_reason", ""),
+                            current_max_tokens,
+                        )
                     raise
                 if wait is None:
                     logger.warning(
@@ -777,6 +851,7 @@ class AIClient:
                     "[小作文生成器] AI 调用失败（第 %s/%s 次，%s），%.1fs 后重试",
                     attempt, MAX_ATTEMPTS, type(exc).__name__, wait,
                 )
+                current_max_tokens = next_budget
                 if wait > 0:
                     await asyncio.sleep(wait)
                 continue
@@ -788,6 +863,12 @@ class AIClient:
                 "max_attempts": MAX_ATTEMPTS,
                 "status": "success",
                 "error_category": "",
+                "termination_reason": "",
+                "request_budget": current_max_tokens,
+                "budget_capability": "budget_supported",
+                "recovery_action": (
+                    "raise_budget" if current_max_tokens != max_tokens else "none"
+                ),
                 "duration_ms": int((time.monotonic() - started) * 1000),
                 "will_retry": False,
                 "model": result.get("model", self.model),
@@ -886,7 +967,7 @@ class AIClient:
                             "Chat Completions 以工具调用结束，不是最终正文",
                             "❌ AI 服务未返回有效内容，请稍后重试",
                         )
-                    if candidate in {"stop", "length", "content_filter"}:
+                    if candidate in {"stop", "length"}:
                         finish_reason = candidate
                         truncated = candidate == "length"
             elif self.api_format == API_FORMAT_ANTHROPIC_MESSAGES:
@@ -905,25 +986,37 @@ class AIClient:
                         )
                     if candidate == "pause_turn":
                         # 服务端暂停（如内置工具未完成），暂停前的文本
-                        # 不是最终成稿，不能投递。
+                        # 不是最终成稿，不能投递，也不按最大输出截断处理。
                         raise AIClientIncomplete(
                             "Anthropic Messages stop_reason=pause_turn",
                             "❌ AI 回答未完成，请稍后重试",
+                            termination_reason="pause",
                         )
-                    if candidate in {"max_tokens", "model_context_window_exceeded"}:
-                        finish_reason = "length" if candidate == "max_tokens" else candidate
+                    if candidate == "max_tokens":
+                        finish_reason = "length"
                         truncated = True
+                    elif candidate == "model_context_window_exceeded":
+                        # 上下文窗口超限是输入侧问题，不是输出上限截断，
+                        # 不能计入“最大输出”类别，也不能靠重试解决。
+                        raise AIClientIncomplete(
+                            "Anthropic Messages 超出上下文窗口",
+                            "❌ AI 输入超出模型上下文窗口，请缩短输入后重试",
+                            termination_reason="context_window",
+                        )
                     elif candidate in {"end_turn", "stop_sequence"}:
                         finish_reason = "stop"
+            if truncated:
+                # 已明确达到输出上限：正文不完整，绝不投递；交给上层做
+                # 一次统一重试（可调预算的宿主会提高输出预算）。
+                raise AIClientTruncated(
+                    f"AI 响应达到输出上限（finish_reason={finish_reason or 'length'}）",
+                    "❌ AI 回答达到最大输出长度而被截断，请重试或降低字数档位",
+                    termination_reason="max_output_tokens",
+                )
             try:
                 content = self._extract_content(data)
             except ValueError as e:
                 logger.error("[小作文生成器] AI 响应没有可用正文: %s", e)
-                if truncated:
-                    raise AIClientIncomplete(
-                        "AI 响应达到输出上限且没有完整正文",
-                        "❌ AI 回答达到最大输出长度而被截断，请重试或降低字数档位",
-                    )
                 raise AIClientEmptyResponse(
                     f"AI 响应正文为空: {e}",
                     "❌ AI 服务未返回有效内容，请稍后重试",

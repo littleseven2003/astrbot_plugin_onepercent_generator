@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import time
 from urllib.parse import urlparse
 
 import httpx
+
+logger = logging.getLogger("astrbot")
 
 try:  # 真实宿主异常；测试替身环境允许缺失。
     from astrbot.core.exceptions import EmptyModelOutputError
@@ -33,12 +36,15 @@ from .ai_client import (
     AIClientNotConfigured,
     AIClientRefusal,
     AIClientTimeout,
+    AIClientTruncated,
     MAX_ATTEMPTS,
+    MAX_OUTPUT_TOKENS_CAP,
     MIN_ATTEMPT_SECONDS,
     TOTAL_DEADLINE_SECONDS,
     is_retryable_error,
+    raised_output_budget,
 )
-from .prompt import SYSTEM_PROMPT
+from .prompt import SYSTEM_PROMPT, article_length_range
 
 MODEL_SOURCE_ASTRBOT = "astrbot"
 MODEL_SOURCE_MANUAL = "manual"
@@ -273,6 +279,11 @@ def _astrbot_raw_finish_reason(raw) -> str:
         return candidate
     incomplete = _raw_attr(raw, "incomplete_details")
     if incomplete is not None:
+        # 只有 incomplete_details.reason=max_output_tokens 才是输出上限截断；
+        # 其他原因（内容过滤、pause、未知）都按泛化 incomplete 处理。
+        reason = _enum_reason(_item_attr(incomplete, "reason"))
+        if reason in {"MAX_OUTPUT_TOKENS", "MAX_TOKENS", "LENGTH"}:
+            return "length"
         return "incomplete"
     status = _raw_attr(raw, "status")
     if isinstance(status, str):
@@ -488,6 +499,18 @@ class ModelService:
             )
         return provider
 
+    def _astrbot_supports_budget(self) -> bool:
+        """AstrBot 的 llm_generate 是否显式接受 max_tokens 输出预算。
+
+        只有签名里明确有 max_tokens 才认为“可调预算”；能力未知的宿主不能
+        强塞参数，改用同档下限的精简重写提示重试。
+        """
+        try:
+            params = inspect.signature(self.context.llm_generate).parameters
+        except (AttributeError, TypeError, ValueError):
+            return False
+        return "max_tokens" in params
+
     async def _astrbot_generate(
         self, prompt: str, umo: str = "", system_prompt: str = "",
         max_tokens: int | None = None,
@@ -501,15 +524,11 @@ class ModelService:
             "system_prompt": system_prompt or None,
         }
         # 只在 Provider 明确支持时传输出预算，避免给不兼容接口强塞参数。
-        if isinstance(max_tokens, int) and max_tokens > 0:
-            try:
-                params = inspect.signature(
-                    self.context.llm_generate
-                ).parameters
-            except (TypeError, ValueError):
-                params = {}
-            if "max_tokens" in params:
-                kwargs["max_tokens"] = max_tokens
+        if (
+            isinstance(max_tokens, int) and max_tokens > 0
+            and self._astrbot_supports_budget()
+        ):
+            kwargs["max_tokens"] = max_tokens
         try:
             response = await self.context.llm_generate(**kwargs)
         except AIClientError:
@@ -562,17 +581,32 @@ class ModelService:
                 "❌ AI 回答未完成，请稍后重试",
             )
         finish_reason = _astrbot_raw_finish_reason(raw)
-        truncated = finish_reason in {"length", "max_tokens", "incomplete"}
         if finish_reason == "content_filter":
             raise AIClientAPIError(
                 "AstrBot 模型响应被内容过滤",
                 "❌ AI 回答因内容安全过滤而中断，请调整输入后重试",
                 status=400,
             )
-        if truncated:
-            raise AIClientIncomplete(
-                f"AstrBot 模型响应被截断（{finish_reason}）",
+        if finish_reason in {"length", "max_tokens"}:
+            # 明确达到输出上限：可证实属于最大输出截断，进入一次统一重试。
+            raise AIClientTruncated(
+                f"AstrBot 模型响应达到输出上限（{finish_reason}）",
                 "❌ AI 回答达到最大输出长度而被截断，请重试或降低字数档位",
+                termination_reason="max_output_tokens",
+            )
+        if finish_reason in {"context_window", "model_context_window_exceeded"}:
+            raise AIClientIncomplete(
+                "AstrBot 模型输入超出上下文窗口",
+                "❌ AI 输入超出模型上下文窗口，请缩短输入后重试",
+                termination_reason="context_window",
+            )
+        if finish_reason == "incomplete":
+            # 泛化的 incomplete（pause、内容过滤、未知原因等）不按最大输出
+            # 截断处理，也不能靠提高输出预算重试。
+            raise AIClientIncomplete(
+                "AstrBot 模型响应未完成（incomplete）",
+                "❌ AI 回答未完成，请稍后重试",
+                termination_reason="incomplete",
             )
 
         content = str(getattr(response, "completion_text", "") or "")
@@ -608,13 +642,39 @@ class ModelService:
             "truncated": False,
         }
 
+    @staticmethod
+    def _concise_recovery_prompt(prompt: str, length_level) -> str:
+        """预算不可调时用的同档下限精简重写提示（不改档位、不改配置）。"""
+        low = 0
+        try:
+            if length_level is not None:
+                low, _high = article_length_range(length_level)
+        except Exception:
+            low = 0
+        target = f"约 {low} 字（该档区间下限）" if low else "该档字数区间下限附近"
+        return (
+            f"{prompt}\n\n补充要求：上一条回答因达到输出上限被截断。请在满足"
+            f"上面字数区间的前提下更精简地重写，把正文压缩到{target}，删掉"
+            "重复修饰与次要铺陈，保留全部必需字段和既定格式，直接输出完整成品。"
+        )
+
     async def _astrbot_generate_with_retry(
         self, prompt: str, umo: str = "", max_tokens: int | None = None,
-        request_id: str = "", on_attempt=None,
+        request_id: str = "", on_attempt=None, length_level=None,
     ) -> dict:
-        """AstrBot Provider 与手动 API 共用同一套重试契约。"""
+        """AstrBot Provider 与手动 API 共用同一套重试契约。
+
+        输出上限截断：可调预算的宿主按 1.5 倍提高预算重试；预算不可调或
+        能力未知的宿主用同档下限的精简重写提示重试。两类都只重试一次。
+        """
         deadline = time.monotonic() + TOTAL_DEADLINE_SECONDS
         last_error: Exception | None = None
+        supports_budget = self._astrbot_supports_budget()
+        budget_capability = (
+            "budget_supported" if supports_budget else "budget_unknown"
+        )
+        current_max_tokens = max_tokens
+        current_prompt = prompt
         for attempt in range(1, MAX_ATTEMPTS + 1):
             started = time.monotonic()
             remaining = deadline - time.monotonic()
@@ -627,7 +687,7 @@ class ModelService:
             try:
                 result = await asyncio.wait_for(
                     self._astrbot_generate(
-                        prompt, umo=umo, max_tokens=max_tokens
+                        current_prompt, umo=umo, max_tokens=current_max_tokens
                     ),
                     timeout=remaining,
                 )
@@ -641,26 +701,66 @@ class ModelService:
                 retryable = is_retryable_error(exc) and attempt < MAX_ATTEMPTS
                 exc_remaining = deadline - time.monotonic()
                 can_retry = retryable and exc_remaining > MIN_ATTEMPT_SECONDS
+                next_budget = current_max_tokens
+                next_prompt = current_prompt
+                recovery_action = "none"
+                if can_retry and isinstance(exc, AIClientTruncated):
+                    if supports_budget:
+                        next_budget = raised_output_budget(current_max_tokens)
+                        recovery_action = (
+                            "raise_budget"
+                            if next_budget != current_max_tokens else "none"
+                        )
+                    else:
+                        next_prompt = self._concise_recovery_prompt(
+                            prompt, length_level
+                        )
+                        recovery_action = "concise_rewrite"
                 await self._emit_attempt(on_attempt, {
                     "request_id": request_id,
                     "attempt": attempt,
                     "max_attempts": MAX_ATTEMPTS,
                     "status": "failed",
                     "error_category": type(exc).__name__,
+                    "termination_reason": getattr(
+                        exc, "termination_reason", ""
+                    ),
+                    "request_budget": current_max_tokens,
+                    "budget_capability": budget_capability,
+                    "recovery_action": recovery_action,
                     "duration_ms": int((time.monotonic() - started) * 1000),
                     "will_retry": can_retry,
                 })
                 if not can_retry:
+                    if isinstance(exc, AIClientTruncated):
+                        logger.warning(
+                            "[小作文生成器] AstrBot 输出上限截断已重试仍失败"
+                            "（budget=%s, capability=%s），建议用户降低一档或"
+                            "检查 Provider 输出上限",
+                            current_max_tokens, budget_capability,
+                        )
                     raise exc
+                current_max_tokens = next_budget
+                current_prompt = next_prompt
                 continue
             result["request_id"] = request_id
             result["attempts"] = attempt
+            if current_max_tokens != max_tokens:
+                success_recovery = "raise_budget"
+            elif current_prompt is not prompt:
+                success_recovery = "concise_rewrite"
+            else:
+                success_recovery = "none"
             await self._emit_attempt(on_attempt, {
                 "request_id": request_id,
                 "attempt": attempt,
                 "max_attempts": MAX_ATTEMPTS,
                 "status": "success",
                 "error_category": "",
+                "termination_reason": "",
+                "request_budget": current_max_tokens,
+                "budget_capability": budget_capability,
+                "recovery_action": success_recovery,
                 "duration_ms": int((time.monotonic() - started) * 1000),
                 "will_retry": False,
                 "model": result.get("model", ""),
@@ -683,7 +783,7 @@ class ModelService:
 
     async def generate(
         self, prompt: str, umo: str = "", max_tokens: int | None = None,
-        request_id: str = "", on_attempt=None,
+        request_id: str = "", on_attempt=None, length_level=None,
     ) -> dict:
         if self.source == MODEL_SOURCE_ASTRBOT:
             return await self._astrbot_generate_with_retry(
@@ -692,6 +792,7 @@ class ModelService:
                 max_tokens=max_tokens,
                 request_id=request_id,
                 on_attempt=on_attempt,
+                length_level=length_level,
             )
         if self.manual_client is None:
             raise AIClientNotConfigured(

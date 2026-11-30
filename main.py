@@ -63,7 +63,7 @@ from .search_service import (
     "littleseven2003",
     "百分之一小作文生成器",
     "在QQ聊天中通过关键词触发，自动生成符合TapTap《百分之一》活动格式的游戏推荐帖",
-    "0.5.0",
+    "0.5.1",
 )
 class OnePercentGenerator(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -428,6 +428,18 @@ class OnePercentGenerator(Star):
                 "will_retry": bool(payload.get("will_retry")),
                 "finish_reason": str(payload.get("finish_reason") or ""),
                 "truncated": bool(payload.get("truncated")),
+                # 截断诊断：只记终止原因、请求预算、预算能力与恢复动作，
+                # 不记正文或任何密钥。
+                "termination_reason": str(
+                    payload.get("termination_reason") or ""
+                ),
+                "request_budget": payload.get("request_budget"),
+                "budget_capability": str(
+                    payload.get("budget_capability") or ""
+                ),
+                "recovery_action": str(
+                    payload.get("recovery_action") or ""
+                ),
             })
         except Exception:
             logger.exception("[小作文生成器] 记录模型尝试统计失败")
@@ -488,7 +500,7 @@ class OnePercentGenerator(Star):
 
     async def _call_model(
         self, method: str, *args, umo: str = "", max_tokens: int | None = None,
-        request_id: str = "", **kwargs,
+        request_id: str = "", length_level=None, **kwargs,
     ):
         """调用统一模型层；兼容测试中注入的旧 FakeAIClient 签名。
 
@@ -504,6 +516,7 @@ class OnePercentGenerator(Star):
         accepts_max_tokens = False
         accepts_request_id = False
         accepts_attempt = False
+        accepts_length_level = False
         if signature is not None:
             params = signature.parameters
             has_kwargs = any(
@@ -514,11 +527,14 @@ class OnePercentGenerator(Star):
             accepts_max_tokens = "max_tokens" in params or has_kwargs
             accepts_request_id = "request_id" in params or has_kwargs
             accepts_attempt = "on_attempt" in params or has_kwargs
+            accepts_length_level = "length_level" in params
         started = time.monotonic()
         if max_tokens is not None and accepts_max_tokens:
             kwargs["max_tokens"] = max_tokens
         if request_id and accepts_request_id:
             kwargs["request_id"] = request_id
+        if length_level is not None and accepts_length_level:
+            kwargs["length_level"] = length_level
         if accepts_attempt:
             async def on_attempt(payload):
                 await self._record_model_attempt(method, umo, payload)
@@ -692,6 +708,7 @@ class OnePercentGenerator(Star):
                 umo=self._get_umo(event),
                 max_tokens=article_output_tokens(request_length_level),
                 request_id=request_id,
+                length_level=request_length_level,
             )
         except AIClientError as e:
             logger.error(f"[小作文生成器] AI 调用失败: {e}")
