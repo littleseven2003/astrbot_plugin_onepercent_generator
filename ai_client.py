@@ -91,7 +91,13 @@ REFUSAL_PREFIXES = (
     "i'm unable to",
 )
 
-# 额度耗尽与限流共用 429，但额度耗尽重试没有意义。
+# 无法提高输出预算（已达上限、Provider 明确上限等）时，用同档下限的精简
+# 重写提示重试，避免把唯一一次机会浪费在与上次完全相同的请求上。
+CONCISE_RECOVERY_SUFFIX = (
+    "\n\n补充要求：上一条回答因达到输出上限被截断。请在满足上面字数区间的"
+    "前提下更精简地重写，把正文压缩到该档区间下限附近，删掉重复修饰与次要"
+    "铺陈，保留全部必需字段和既定格式，直接输出完整成品。"
+)
 QUOTA_ERROR_CODES = frozenset({
     "insufficient_quota",
     "billing_hard_limit_reached",
@@ -316,6 +322,38 @@ class AIClient:
             return False
         for block in blocks:
             if isinstance(block, dict) and block.get("type") == "refusal":
+                return True
+        return False
+
+    def _has_structured_refusal(self, data: dict) -> bool:
+        """三种协议统一识别结构化拒答，须先于截断判定。
+
+        明确拒答不是“不完整正文”，不能进入输出上限重试：即使同时带
+        finish_reason=length / max_output_tokens，也按拒答直接返回。
+        """
+        if not isinstance(data, dict):
+            return False
+        if self.api_format == API_FORMAT_CHAT_COMPLETIONS:
+            choices = data.get("choices")
+            if (
+                isinstance(choices, list) and choices
+                and isinstance(choices[0], dict)
+            ):
+                message = choices[0].get("message")
+                if isinstance(message, dict):
+                    if message.get("refusal"):
+                        return True
+                    if self._has_refusal_block(message.get("content")):
+                        return True
+            return False
+        if self.api_format == API_FORMAT_ANTHROPIC_MESSAGES:
+            return self._has_refusal_block(data.get("content"))
+        for item in data.get("output") or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "refusal" or item.get("refusal"):
+                return True
+            if self._has_refusal_block(item.get("content")):
                 return True
         return False
 
@@ -796,11 +834,13 @@ class AIClient:
         # 手动 API 三种协议都在请求体里显式发送输出预算，因此“可调预算”
         # 能力确定；截断重试时按 1.5 倍提高预算（不降低初始值，上限 8192）。
         current_max_tokens = max_tokens
+        current_user_prompt = user_prompt
         for attempt in range(1, MAX_ATTEMPTS + 1):
             started = time.monotonic()
             try:
                 result = await self._call_ai_once(
-                    system_prompt, user_prompt, temperature, current_max_tokens,
+                    system_prompt, current_user_prompt, temperature,
+                    current_max_tokens,
                     deadline=deadline,
                 )
             except AIClientError as exc:
@@ -809,12 +849,19 @@ class AIClient:
                 wait = self._retry_wait_seconds(exc, deadline) if retryable else None
                 recovery_action = "none"
                 next_budget = current_max_tokens
-                if retryable and isinstance(exc, AIClientTruncated):
-                    next_budget = raised_output_budget(current_max_tokens)
-                    recovery_action = (
-                        "raise_budget" if next_budget != current_max_tokens
-                        else "none"
-                    )
+                next_prompt = current_user_prompt
+                if can_truncate_recover := (
+                    retryable and isinstance(exc, AIClientTruncated)
+                ):
+                    candidate = raised_output_budget(current_max_tokens)
+                    if candidate != current_max_tokens:
+                        next_budget = candidate
+                        recovery_action = "raise_budget"
+                    else:
+                        # 预算已到上限/无法再提高：改用同档下限精简重写，
+                        # 不把唯一一次机会浪费在完全相同的请求上。
+                        next_prompt = current_user_prompt + CONCISE_RECOVERY_SUFFIX
+                        recovery_action = "concise_rewrite"
                 await self._emit_attempt(on_attempt, {
                     "request_id": request_id,
                     "attempt": attempt,
@@ -852,6 +899,7 @@ class AIClient:
                     attempt, MAX_ATTEMPTS, type(exc).__name__, wait,
                 )
                 current_max_tokens = next_budget
+                current_user_prompt = next_prompt
                 if wait > 0:
                     await asyncio.sleep(wait)
                 continue
@@ -867,7 +915,9 @@ class AIClient:
                 "request_budget": current_max_tokens,
                 "budget_capability": "budget_supported",
                 "recovery_action": (
-                    "raise_budget" if current_max_tokens != max_tokens else "none"
+                    "raise_budget" if current_max_tokens != max_tokens
+                    else ("concise_rewrite"
+                          if current_user_prompt is not user_prompt else "none")
                 ),
                 "duration_ms": int((time.monotonic() - started) * 1000),
                 "will_retry": False,
@@ -940,6 +990,14 @@ class AIClient:
                 raise AIClientTimeout(
                     "AI 调用超出总时限",
                     "❌ AI 生成超时，请稍后重试",
+                )
+
+            # 结构化拒答优先于截断判定：明确拒答即使伴随 length /
+            # max_output_tokens 也不是“不完整可重试”，不能进入重试。
+            if self._has_structured_refusal(data):
+                raise AIClientRefusal(
+                    "AI 返回结构化拒答（优先于截断判定）",
+                    "❌ AI 拒绝了本次请求，请调整输入后重试",
                 )
 
             self._check_response_status(data)

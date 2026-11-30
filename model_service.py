@@ -35,6 +35,7 @@ from .ai_client import (
     AIClientIncomplete,
     AIClientNotConfigured,
     AIClientRefusal,
+    AIClientResponseFailed,
     AIClientTimeout,
     AIClientTruncated,
     MAX_ATTEMPTS,
@@ -279,11 +280,15 @@ def _astrbot_raw_finish_reason(raw) -> str:
         return candidate
     incomplete = _raw_attr(raw, "incomplete_details")
     if incomplete is not None:
-        # 只有 incomplete_details.reason=max_output_tokens 才是输出上限截断；
-        # 其他原因（内容过滤、pause、未知）都按泛化 incomplete 处理。
+        # 明确原因优先：max_output_tokens 才是输出上限截断；content_filter
+        # 要单独分类，不能降级成泛化 incomplete；其余按泛化 incomplete。
         reason = _enum_reason(_item_attr(incomplete, "reason"))
         if reason in {"MAX_OUTPUT_TOKENS", "MAX_TOKENS", "LENGTH"}:
             return "length"
+        if reason in {"CONTENT_FILTER", "SAFETY", "PROHIBITED_CONTENT"}:
+            return "content_filter"
+        if reason in {"PAUSE", "PAUSE_TURN"}:
+            return "pause_turn"
         return "incomplete"
     status = _raw_attr(raw, "status")
     if isinstance(status, str):
@@ -574,13 +579,11 @@ class ModelService:
                 "AstrBot 模型返回明确拒答",
                 "❌ AstrBot 模型拒绝了本次请求，请调整输入后重试",
             )
-        child_state = _astrbot_output_child_state(raw)
-        if child_state:
-            raise AIClientIncomplete(
-                f"AstrBot 响应子项未完成（{child_state}）",
-                "❌ AI 回答未完成，请稍后重试",
-            )
         finish_reason = _astrbot_raw_finish_reason(raw)
+        # 先处理明确的顶层终止原因（max_output_tokens / content_filter /
+        # 上下文窗口 / failed / cancelled / pending / pause），再处理没有
+        # 明确原因的子项状态；否则顶层 max_output_tokens 会被子项
+        # incomplete 抢先误判成泛化未完成。
         if finish_reason == "content_filter":
             raise AIClientAPIError(
                 "AstrBot 模型响应被内容过滤",
@@ -600,13 +603,30 @@ class ModelService:
                 "❌ AI 输入超出模型上下文窗口，请缩短输入后重试",
                 termination_reason="context_window",
             )
-        if finish_reason == "incomplete":
-            # 泛化的 incomplete（pause、内容过滤、未知原因等）不按最大输出
-            # 截断处理，也不能靠提高输出预算重试。
+        if finish_reason in {
+            "failed", "cancelled", "canceled", "queued", "in_progress",
+        }:
+            # 显式失败/取消/未完成状态：即使 completion_text 有片段也不能
+            # 当成稿，且不重试。
+            raise AIClientResponseFailed(
+                f"AstrBot 模型响应状态 {finish_reason}",
+                "❌ AI 回答未完成或失败，请稍后重试",
+            )
+        if finish_reason in {"pause_turn", "pause"}:
             raise AIClientIncomplete(
-                "AstrBot 模型响应未完成（incomplete）",
+                "AstrBot 模型响应暂停（pause_turn）",
                 "❌ AI 回答未完成，请稍后重试",
-                termination_reason="incomplete",
+                termination_reason="pause",
+            )
+        # 无明确顶层原因时，再看子项明确未完成状态；两者都是泛化
+        # incomplete，不按最大输出截断重试。
+        child_state = _astrbot_output_child_state(raw)
+        if finish_reason == "incomplete" or child_state:
+            raise AIClientIncomplete(
+                "AstrBot 模型响应未完成"
+                f"（{child_state or finish_reason or 'incomplete'}）",
+                "❌ AI 回答未完成，请稍后重试",
+                termination_reason=child_state or "incomplete",
             )
 
         content = str(getattr(response, "completion_text", "") or "")
@@ -705,13 +725,16 @@ class ModelService:
                 next_prompt = current_prompt
                 recovery_action = "none"
                 if can_retry and isinstance(exc, AIClientTruncated):
-                    if supports_budget:
-                        next_budget = raised_output_budget(current_max_tokens)
-                        recovery_action = (
-                            "raise_budget"
-                            if next_budget != current_max_tokens else "none"
-                        )
+                    candidate = (
+                        raised_output_budget(current_max_tokens)
+                        if supports_budget else current_max_tokens
+                    )
+                    if supports_budget and candidate != current_max_tokens:
+                        next_budget = candidate
+                        recovery_action = "raise_budget"
                     else:
+                        # 预算不可调或已达上限：用同档下限精简重写，
+                        # 不把唯一一次机会浪费在完全相同的请求上。
                         next_prompt = self._concise_recovery_prompt(
                             prompt, length_level
                         )

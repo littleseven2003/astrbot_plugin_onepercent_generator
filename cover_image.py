@@ -1,10 +1,11 @@
 """按游戏名解析并下载官方封面。
 
-只允许白名单内的官方 HTTPS 来源；限制跳转次数、响应大小与耗时。
-预设游戏直接使用已核对的固定封面；没有固定图或下载失败时，按最终选定
-的游戏名查询 Steam 官方 Store Search，只采用明确同名的本体 app，再从
-Steam 官方 CDN 下载。下载失败、来源未收录或格式不符时返回 None，由投递
-层显示「配图暂不可用」，不影响正文发送。
+只允许白名单内的官方 HTTPS 来源；限制跳转次数、响应大小、真实图像格式
+与整体耗时。预设游戏直接使用已核对的固定封面；没有固定图或下载失败时，
+按最终选定的游戏名查询 Steam 官方 Store Search，只采用「明确同名且经
+appdetails 确认为本体 game」的条目，再从 Steam 官方 CDN 下载。固定封面、
+Steam 搜索、候选下载与跳转共用同一个 12s 全程时限。任一步失败或超时都
+返回 None，由投递层显示「配图暂不可用」，不影响正文发送。
 """
 
 import logging
@@ -43,16 +44,25 @@ MAX_BYTES = 5 * 1024 * 1024
 TIMEOUT_SECONDS = 10.0
 MAX_REDIRECTS = 2
 
-# Steam 官方 Store Search：只查询游戏名，不发送经历、身份或正文，也不需要
-# 额外 API key。仅采用 type=app 且归一后同名的本体结果，不取 DLC/续作或
-# 第一条模糊结果。
+# Steam 官方接口：只查询游戏名，不发送经历、身份或正文，也不需要额外 key。
+# Store Search 的 type 只是条目类别，本体/DLC 需再用 appdetails 的 data.type
+# 确认；同名歧义直接跳过，绝不误配。
 STEAM_SEARCH_URL = "https://store.steampowered.com/api/storesearch/"
+STEAM_APPDETAILS_URL = "https://store.steampowered.com/api/appdetails"
 STEAM_CDN_TEMPLATE = (
     "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/header.jpg"
 )
 STEAM_SEARCH_MAX_ITEMS = 20
-# 查图（必要时含搜索 + 下载）统一总时限，避免拖住整条投递链路。
+# 固定封面、搜索、候选下载/跳转共用同一全程时限。
 SEARCH_TOTAL_DEADLINE_SECONDS = 12.0
+
+# 真实图像魔数：Content-Type 可能被伪装，必须校验正文确实是对应图片格式。
+_IMAGE_SIGNATURES = (
+    (b"\x89PNG\r\n\x1a\n", "png"),
+    (b"\xff\xd8\xff", "jpeg"),
+    (b"GIF87a", "gif"),
+    (b"GIF89a", "gif"),
+)
 
 
 def normalize_game_name(name: str) -> str:
@@ -84,6 +94,23 @@ def _is_allowed_url(url: str) -> bool:
     return parsed.scheme == "https" and parsed.hostname in ALLOWED_HOSTS
 
 
+def _looks_like_image(data: bytes) -> bool:
+    """按文件魔数确认是支持的图片格式（PNG/JPEG/GIF/WebP）。"""
+    if not data:
+        return False
+    for signature, _name in _IMAGE_SIGNATURES:
+        if data.startswith(signature):
+            return True
+    # WebP: RIFF....WEBP
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return True
+    return False
+
+
+def _remaining(deadline: float) -> float:
+    return deadline - time.monotonic()
+
+
 def _steam_search_request_url(game_name: str) -> str:
     from urllib.parse import urlencode
 
@@ -93,6 +120,13 @@ def _steam_search_request_url(game_name: str) -> str:
         "cc": "CN",
     })
     return f"{STEAM_SEARCH_URL}?{query}"
+
+
+def _steam_appdetails_url(appid: int) -> str:
+    from urllib.parse import urlencode
+
+    query = urlencode({"appids": str(appid), "l": "schinese"})
+    return f"{STEAM_APPDETAILS_URL}?{query}"
 
 
 def _steam_appid_of(item) -> int | None:
@@ -110,25 +144,50 @@ def _steam_appid_of(item) -> int | None:
     return None
 
 
-async def _search_steam_cover(game_name: str, client) -> str | None:
-    """查询 Steam Store Search，返回同名本体 app 的官方 CDN 封面地址。"""
-    key = _match_key(game_name)
-    if not key:
+async def _json_or_none(resp):
+    try:
+        return resp.json()
+    except Exception:
         return None
-    deadline = time.monotonic() + SEARCH_TOTAL_DEADLINE_SECONDS
+
+
+async def _is_base_game(client, appid: int, deadline: float) -> bool:
+    """用官方 appdetails 确认该 appid 是本体 game（非 DLC/demo 等）。"""
+    if _remaining(deadline) <= 0:
+        return False
+    try:
+        resp = await client.get(_steam_appdetails_url(appid))
+    except Exception:
+        return False
+    if getattr(resp, "status_code", 0) != 200 or _remaining(deadline) <= 0:
+        return False
+    payload = await _json_or_none(resp)
+    if not isinstance(payload, dict):
+        return False
+    entry = payload.get(str(appid)) or payload.get(appid)
+    if not isinstance(entry, dict) or not entry.get("success"):
+        return False
+    data = entry.get("data")
+    if not isinstance(data, dict):
+        return False
+    return str(data.get("type") or "").strip().lower() == "game"
+
+
+async def _search_steam_cover(game_name: str, client, deadline: float) -> str | None:
+    """查询 Steam Store Search + appdetails，返回同名本体官方 CDN 地址。"""
+    key = _match_key(game_name)
+    if not key or _remaining(deadline) <= 0:
+        return None
     try:
         resp = await client.get(_steam_search_request_url(game_name))
-        if time.monotonic() >= deadline:
+        if getattr(resp, "status_code", 0) != 200 or _remaining(deadline) <= 0:
             return None
-        if getattr(resp, "status_code", 0) != 200:
-            return None
-        try:
-            payload = resp.json()
-        except Exception:
-            return None
+        payload = await _json_or_none(resp)
         items = payload.get("items") if isinstance(payload, dict) else None
         if not isinstance(items, list):
             return None
+        candidates = []
+        seen = set()
         for item in items[:STEAM_SEARCH_MAX_ITEMS]:
             if not isinstance(item, dict):
                 continue
@@ -136,15 +195,20 @@ async def _search_steam_cover(game_name: str, client) -> str | None:
                 continue
             name = item.get("name")
             if not isinstance(name, str) or _match_key(name) != key:
-                # 只有明确同名本体才采用，不退回第一条模糊结果。
                 continue
             appid = _steam_appid_of(item)
-            if appid is None:
+            if appid is None or appid in seen:
                 continue
-            url = STEAM_CDN_TEMPLATE.format(appid=appid)
-            if _is_allowed_url(url):
-                return url
-        return None
+            seen.add(appid)
+            candidates.append(appid)
+        if len(candidates) != 1:
+            # 没有同名本体，或存在同名歧义（无法区分本体与同名 DLC）时跳过。
+            return None
+        appid = candidates[0]
+        if not await _is_base_game(client, appid, deadline):
+            return None
+        url = STEAM_CDN_TEMPLATE.format(appid=appid)
+        return url if _is_allowed_url(url) else None
     except Exception as exc:  # 搜索失败一律按缺图处理
         logger.warning(
             "[小作文生成器] Steam 配图搜索失败: %s", type(exc).__name__
@@ -207,13 +271,19 @@ async def _fetch_once(client, url: str):
     return status, headers, data or b"", too_large
 
 
-async def _download_url(client, url: str) -> bytes | None:
-    """按跳转与大小/类型限制下载一个白名单地址；失败返回 None。"""
+async def _download_url(client, url: str, deadline: float) -> bytes | None:
+    """按跳转与大小/类型/真实图像限制下载一个白名单地址；失败返回 None。"""
     for _ in range(MAX_REDIRECTS + 1):
+        if _remaining(deadline) <= 0:
+            logger.warning("[小作文生成器] 配图下载超出全程时限，放弃")
+            return None
         if not _is_allowed_url(url):
             logger.warning("[小作文生成器] 封面地址不在白名单: %s", url)
             return None
         status, headers, data, too_large = await _fetch_once(client, url)
+        if _remaining(deadline) <= 0:
+            logger.warning("[小作文生成器] 配图下载超出全程时限，放弃")
+            return None
         if status in (301, 302, 303, 307, 308):
             location = headers.get("location", "")
             url = str(httpx.URL(url).join(location))
@@ -235,6 +305,11 @@ async def _download_url(client, url: str) -> bytes | None:
             return None
         if not data:
             return None
+        if not _looks_like_image(data):
+            # Content-Type 声称是图片但正文不是真实图像：拒绝，避免把
+            # 伪装成 image/png 的文本塞进第二节点。
+            logger.warning("[小作文生成器] 封面正文不是真实图像，已拒绝")
+            return None
         return data
     return None
 
@@ -242,11 +317,15 @@ async def _download_url(client, url: str) -> bytes | None:
 async def download_cover(game_name: str, client=None) -> bytes | None:
     """下载封面；预设缺失或下载失败时回退 Steam 官方同名本体封面。
 
-    任何限制不满足或失败都返回 None，由投递层显示「配图暂不可用」。
+    固定封面、Steam 搜索、候选下载与跳转共用同一 12s 全程时限；任一步
+    失败或超时返回 None，由投递层显示「配图暂不可用」。
     """
+    deadline = time.monotonic() + SEARCH_TOTAL_DEADLINE_SECONDS
     owns_client = client is None
     if owns_client:
-        client = httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=False)
+        client = httpx.AsyncClient(
+            timeout=SEARCH_TOTAL_DEADLINE_SECONDS, follow_redirects=False
+        )
     try:
         preset = cover_url_for(game_name)
         if preset:
@@ -255,7 +334,7 @@ async def download_cover(game_name: str, client=None) -> bytes | None:
                 logger.warning("[小作文生成器] 封面地址不在白名单: %s", preset)
                 return None
             try:
-                data = await _download_url(client, preset)
+                data = await _download_url(client, preset, deadline)
             except Exception as exc:
                 logger.warning(
                     "[小作文生成器] 封面下载失败: %s", type(exc).__name__
@@ -264,10 +343,10 @@ async def download_cover(game_name: str, client=None) -> bytes | None:
             if data is not None:
                 return data
         # 没有固定图或固定图下载失败：按最终游戏名查 Steam 官方同名本体。
-        steam_url = await _search_steam_cover(game_name, client)
+        steam_url = await _search_steam_cover(game_name, client, deadline)
         if steam_url and _is_allowed_url(steam_url):
             try:
-                return await _download_url(client, steam_url)
+                return await _download_url(client, steam_url, deadline)
             except Exception as exc:
                 logger.warning(
                     "[小作文生成器] Steam 封面下载失败: %s",

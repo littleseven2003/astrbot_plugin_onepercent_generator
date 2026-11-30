@@ -17,6 +17,10 @@ from astrbot_plugin_onepercent_generator.cover_image import (  # noqa: E402
     normalize_game_name,
 )
 
+# 真实图像魔数：下载校验要求正文确为图片，不能用 b"img" 之类的假阳性。
+IMG_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+IMG_JPEG = b"\xff\xd8\xff" + b"\x00" * 16
+
 
 class FakeResponse:
     def __init__(self, status=200, headers=None, content=b"", error=None):
@@ -56,12 +60,12 @@ class CoverUrlTests(unittest.TestCase):
 class CoverDownloadTests(unittest.IsolatedAsyncioTestCase):
     async def test_downloads_allowed_image(self):
         client = FakeClient([
-            FakeResponse(headers={"content-type": "image/jpeg"}, content=b"img")
+            FakeResponse(headers={"content-type": "image/png"}, content=IMG_PNG)
         ])
 
         data = await download_cover("原神", client=client)
 
-        self.assertEqual(data, b"img")
+        self.assertEqual(data, IMG_PNG)
         self.assertEqual(len(client.calls), 1)
 
     async def test_rejects_non_whitelisted_host(self):
@@ -112,11 +116,18 @@ class CoverDownloadTests(unittest.IsolatedAsyncioTestCase):
                 status=302,
                 headers={"location": "https://cdn.cloudflare.steamstatic.com/a.jpg"},
             ),
-            FakeResponse(headers={"content-type": "image/jpeg"}, content=b"jpg"),
+            FakeResponse(headers={"content-type": "image/jpeg"}, content=IMG_JPEG),
         ])
 
-        self.assertEqual(await download_cover("原神", client=client), b"jpg")
+        self.assertEqual(await download_cover("原神", client=client), IMG_JPEG)
         self.assertEqual(len(client.calls), 2)
+
+    async def test_rejects_fake_image_body(self):
+        # Content-Type 声称 image/png，但正文不是真实图像：必须拒绝。
+        client = FakeClient([FakeResponse(
+            headers={"content-type": "image/png"}, content=b"not-an-image"
+        )])
+        self.assertIsNone(await download_cover("原神", client=client))
 
     async def test_network_error_returns_none(self):
         client = FakeClient([FakeResponse(error=RuntimeError("boom"))])
