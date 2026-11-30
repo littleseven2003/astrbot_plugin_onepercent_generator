@@ -18,16 +18,19 @@ from urllib.parse import parse_qs, urlsplit
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR.parent))
 
+# 与宿主无关的插件内类型先导入：即使缺少真实 AstrBot SDK，模块也能正常
+# 定义并在测试上 clean skip，而不是在类定义处因 SearchBackend 未定义报错。
+from astrbot_plugin_onepercent_generator.search_service import (  # noqa: E402
+    BackendResult,
+    SearchBackend,
+)
+
 try:
     import astrbot.api.web  # noqa: F401
     from astrbot.core.config.astrbot_config import AstrBotConfig
     from astrbot_plugin_onepercent_generator.config_center_api import ConfigCenterAPI
     from astrbot_plugin_onepercent_generator.main import OnePercentGenerator
     from astrbot_plugin_onepercent_generator.migration import MIGRATION_VERSION
-    from astrbot_plugin_onepercent_generator.search_service import (
-        BackendResult,
-        SearchBackend,
-    )
     ASTRBOT_AVAILABLE = True
 except Exception:
     ASTRBOT_AVAILABLE = False
