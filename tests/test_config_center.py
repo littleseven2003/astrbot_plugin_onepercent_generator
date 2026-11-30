@@ -9,6 +9,13 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
+import sys as _sys
+from pathlib import Path as _Path
+
+_PROJECT_DIR = _Path(__file__).resolve().parents[1]
+if str(_PROJECT_DIR.parent) not in _sys.path:
+    _sys.path.insert(0, str(_PROJECT_DIR.parent))
+
 from astrbot_plugin_onepercent_generator.ai_client import (
     AIClient,
     API_FORMAT_ANTHROPIC_MESSAGES,

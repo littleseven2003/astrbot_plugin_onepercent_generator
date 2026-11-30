@@ -10,18 +10,42 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+import logging
 import time
 from urllib.parse import urlparse
 
 import httpx
 
+logger = logging.getLogger("astrbot")
+
+try:  # 真实宿主异常；测试替身环境允许缺失。
+    from astrbot.core.exceptions import EmptyModelOutputError
+except Exception:  # pragma: no cover - 仅无宿主环境
+    class EmptyModelOutputError(Exception):
+        """AstrBot 无可用模型输出（兼容替身）。"""
+
+
 from .ai_client import (
     AIClient,
     AIClientAPIError,
+    AIClientEmptyResponse,
     AIClientError,
+    AIClientIncomplete,
     AIClientNotConfigured,
+    AIClientRefusal,
+    AIClientResponseFailed,
+    AIClientTimeout,
+    AIClientTruncated,
+    MAX_ATTEMPTS,
+    MAX_OUTPUT_TOKENS_CAP,
+    MIN_ATTEMPT_SECONDS,
+    TOTAL_DEADLINE_SECONDS,
+    is_retryable_error,
+    raised_output_budget,
 )
-from .prompt import SYSTEM_PROMPT
+from .prompt import SYSTEM_PROMPT, article_length_range
 
 MODEL_SOURCE_ASTRBOT = "astrbot"
 MODEL_SOURCE_MANUAL = "manual"
@@ -205,6 +229,138 @@ async def fetch_manual_models(
     return models
 
 
+def _raw_attr(raw, name):
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return raw.get(name)
+    return getattr(raw, name, None)
+
+
+def _item_attr(item, name):
+    return _raw_attr(item, name)
+
+
+def _enum_reason(value) -> str:
+    """把 SDK 枚举/字符串终止原因归一为大写名称。"""
+    if value is None:
+        return ""
+    name = getattr(value, "name", None) or str(value)
+    return str(name).rsplit(".", 1)[-1].strip().upper()
+
+
+def _astrbot_raw_finish_reason(raw) -> str:
+    """从 AstrBot 原始响应提取终止原因（Chat/Anthropic/Responses/Gemini）。"""
+    candidates = _raw_attr(raw, "candidates")
+    if isinstance(candidates, (list, tuple)) and candidates:
+        candidate = candidates[0]
+        reason = _item_attr(candidate, "finish_reason")
+        name = _enum_reason(reason)
+        if name == "MAX_TOKENS":
+            return "length"
+        if name in {
+            "SAFETY", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST",
+            "IMAGE_SAFETY", "RECITATION",
+        }:
+            return "content_filter"
+        if name in {"STOP", "FINISH_REASON_UNSPECIFIED"}:
+            return "stop"
+        if name:
+            return name.lower()
+    choices = _raw_attr(raw, "choices")
+    if isinstance(choices, (list, tuple)) and choices:
+        reason = _item_attr(choices[0], "finish_reason")
+        if isinstance(reason, str):
+            return reason.strip().lower()
+    stop_reason = _raw_attr(raw, "stop_reason")
+    if isinstance(stop_reason, str):
+        candidate = stop_reason.strip().lower()
+        if candidate == "max_tokens":
+            return "length"
+        return candidate
+    incomplete = _raw_attr(raw, "incomplete_details")
+    if incomplete is not None:
+        # 明确原因优先：max_output_tokens 才是输出上限截断；content_filter
+        # 要单独分类，不能降级成泛化 incomplete；其余按泛化 incomplete。
+        reason = _enum_reason(_item_attr(incomplete, "reason"))
+        if reason in {"MAX_OUTPUT_TOKENS", "MAX_TOKENS", "LENGTH"}:
+            return "length"
+        if reason in {"CONTENT_FILTER", "SAFETY", "PROHIBITED_CONTENT"}:
+            return "content_filter"
+        if reason in {"PAUSE", "PAUSE_TURN"}:
+            return "pause_turn"
+        return "incomplete"
+    status = _raw_attr(raw, "status")
+    if isinstance(status, str):
+        return status.strip().lower()
+    return ""
+
+
+def _astrbot_output_child_state(raw) -> str:
+    """Responses 父响应 completed 时，检查 output 子项是否明确未完成。"""
+    output = _raw_attr(raw, "output")
+    if not isinstance(output, (list, tuple)):
+        return ""
+    for item in output:
+        status = _raw_attr(item, "status")
+        if isinstance(status, str):
+            candidate = status.strip().lower()
+            if candidate in {"incomplete", "failed", "cancelled", "canceled"}:
+                return candidate
+    return ""
+
+
+def _astrbot_raw_refusal(raw) -> bool:
+    """原始响应是否带结构化拒答。"""
+    if _raw_attr(raw, "stop_reason") == "refusal":
+        return True
+    choices = _raw_attr(raw, "choices")
+    if isinstance(choices, (list, tuple)) and choices:
+        message = _item_attr(choices[0], "message")
+        if _raw_attr(message, "refusal"):
+            return True
+        content = _raw_attr(message, "content")
+        if _has_block_type(content, "refusal"):
+            return True
+    content = _raw_attr(raw, "content")
+    if _has_block_type(content, "refusal"):
+        return True
+    # Responses API 的拒答位于 output 子项：既可能是独立的 refusal 项，
+    # 也可能是 message 项里的 refusal 内容块。必须在取 output_text 之前
+    # 判定，否则拒答会被当成正文。
+    output = _raw_attr(raw, "output")
+    if isinstance(output, (list, tuple)):
+        for item in output:
+            if _raw_attr(item, "refusal"):
+                return True
+            if _has_block_type(_raw_attr(item, "content"), "refusal"):
+                return True
+    return False
+
+
+def _astrbot_raw_tool_call(raw) -> bool:
+    """原始响应或 LLMResponse 是否带工具调用。"""
+    choices = _raw_attr(raw, "choices")
+    if isinstance(choices, (list, tuple)) and choices:
+        message = _item_attr(choices[0], "message")
+        if _raw_attr(message, "tool_calls"):
+            return True
+    stop_reason = _raw_attr(raw, "stop_reason")
+    if isinstance(stop_reason, str) and stop_reason.strip().lower() == "tool_use":
+        return True
+    return _has_block_type(_raw_attr(raw, "content"), "tool_use")
+
+
+def _has_block_type(blocks, block_type: str) -> bool:
+    if isinstance(blocks, str) or not isinstance(blocks, (list, tuple)):
+        return False
+    for block in blocks:
+        candidate = _item_attr(block, "type")
+        if candidate == block_type:
+            return True
+    return False
+
+
 class ModelService:
     def __init__(self, context, config):
         self.context = context
@@ -348,28 +504,140 @@ class ModelService:
             )
         return provider
 
+    def _astrbot_supports_budget(self) -> bool:
+        """AstrBot 的 llm_generate 是否显式接受 max_tokens 输出预算。
+
+        只有签名里明确有 max_tokens 才认为“可调预算”；能力未知的宿主不能
+        强塞参数，改用同档下限的精简重写提示重试。
+        """
+        try:
+            params = inspect.signature(self.context.llm_generate).parameters
+        except (AttributeError, TypeError, ValueError):
+            return False
+        return "max_tokens" in params
+
     async def _astrbot_generate(
-        self, prompt: str, umo: str = "", system_prompt: str = ""
+        self, prompt: str, umo: str = "", system_prompt: str = "",
+        max_tokens: int | None = None,
     ) -> dict:
+        """单次调用 AstrBot Provider；空正文按可重试错误抛出。"""
         start = time.monotonic()
         provider = await self._astrbot_provider(umo)
+        kwargs = {
+            "chat_provider_id": provider.meta().id,
+            "prompt": prompt,
+            "system_prompt": system_prompt or None,
+        }
+        # 只在 Provider 明确支持时传输出预算，避免给不兼容接口强塞参数。
+        if (
+            isinstance(max_tokens, int) and max_tokens > 0
+            and self._astrbot_supports_budget()
+        ):
+            kwargs["max_tokens"] = max_tokens
         try:
-            response = await self.context.llm_generate(
-                chat_provider_id=provider.meta().id,
-                prompt=prompt,
-                system_prompt=system_prompt or None,
-            )
+            response = await self.context.llm_generate(**kwargs)
         except AIClientError:
             raise
+        except EmptyModelOutputError as exc:
+            # 宿主已确认没有可用输出：与空正文同一条重试契约。
+            raise AIClientEmptyResponse(
+                "AstrBot 模型未返回可用输出",
+                "❌ AstrBot 模型未返回有效内容",
+            ) from exc
+        except asyncio.TimeoutError as exc:
+            raise AIClientTimeout(
+                "AstrBot 模型调用超时",
+                "❌ AstrBot 模型生成超时，请稍后重试",
+            ) from exc
         except Exception as exc:
             raise ModelServiceError(
                 f"AstrBot 模型调用失败: {type(exc).__name__}",
                 "❌ AstrBot 模型调用失败，请检查模型是否启用或稍后重试",
             ) from exc
 
-        content = str(getattr(response, "completion_text", "") or "")
-        if not content.strip():
+        raw = getattr(response, "raw_completion", None)
+        role = str(getattr(response, "role", "") or "").strip().lower()
+        if role == "err":
             raise ModelServiceError(
+                "AstrBot 模型返回错误角色",
+                "❌ AstrBot 模型调用失败，请检查模型配置",
+            )
+        # 工具调用、拒答与终止状态必须先于正文判定：调用前的引导文本
+        # 不是最终成稿。
+        if (
+            role == "tool"
+            or getattr(response, "tools_call_name", None)
+            or getattr(response, "tools_call_args", None)
+            or _astrbot_raw_tool_call(raw)
+        ):
+            raise AIClientEmptyResponse(
+                "AstrBot 模型返回工具调用，不是最终正文",
+                "❌ AstrBot 模型未返回有效内容",
+            )
+        if _astrbot_raw_refusal(raw):
+            raise AIClientRefusal(
+                "AstrBot 模型返回明确拒答",
+                "❌ AstrBot 模型拒绝了本次请求，请调整输入后重试",
+            )
+        finish_reason = _astrbot_raw_finish_reason(raw)
+        # 先处理明确的顶层终止原因（max_output_tokens / content_filter /
+        # 上下文窗口 / failed / cancelled / pending / pause），再处理没有
+        # 明确原因的子项状态；否则顶层 max_output_tokens 会被子项
+        # incomplete 抢先误判成泛化未完成。
+        if finish_reason == "content_filter":
+            raise AIClientAPIError(
+                "AstrBot 模型响应被内容过滤",
+                "❌ AI 回答因内容安全过滤而中断，请调整输入后重试",
+                status=400,
+            )
+        if finish_reason in {"length", "max_tokens"}:
+            # 明确达到输出上限：可证实属于最大输出截断，进入一次统一重试。
+            raise AIClientTruncated(
+                f"AstrBot 模型响应达到输出上限（{finish_reason}）",
+                "❌ AI 回答达到最大输出长度而被截断，请重试或降低字数档位",
+                termination_reason="max_output_tokens",
+            )
+        if finish_reason in {"context_window", "model_context_window_exceeded"}:
+            raise AIClientIncomplete(
+                "AstrBot 模型输入超出上下文窗口",
+                "❌ AI 输入超出模型上下文窗口，请缩短输入后重试",
+                termination_reason="context_window",
+            )
+        if finish_reason in {
+            "failed", "cancelled", "canceled", "queued", "in_progress",
+        }:
+            # 显式失败/取消/未完成状态：即使 completion_text 有片段也不能
+            # 当成稿，且不重试。
+            raise AIClientResponseFailed(
+                f"AstrBot 模型响应状态 {finish_reason}",
+                "❌ AI 回答未完成或失败，请稍后重试",
+            )
+        if finish_reason in {"pause_turn", "pause"}:
+            raise AIClientIncomplete(
+                "AstrBot 模型响应暂停（pause_turn）",
+                "❌ AI 回答未完成，请稍后重试",
+                termination_reason="pause",
+            )
+        # 无明确顶层原因时，再看子项明确未完成状态；两者都是泛化
+        # incomplete，不按最大输出截断重试。
+        child_state = _astrbot_output_child_state(raw)
+        if finish_reason == "incomplete" or child_state:
+            raise AIClientIncomplete(
+                "AstrBot 模型响应未完成"
+                f"（{child_state or finish_reason or 'incomplete'}）",
+                "❌ AI 回答未完成，请稍后重试",
+                termination_reason=child_state or "incomplete",
+            )
+
+        content = str(getattr(response, "completion_text", "") or "")
+        if AIClient._looks_like_refusal(content):
+            raise AIClientRefusal(
+                "AstrBot 模型返回明确拒答文本",
+                "❌ AstrBot 模型拒绝了本次请求，请调整输入后重试",
+            )
+        if not content.strip():
+            # 首次空正文允许重试一次；由 generate() 统一控制尝试次数。
+            raise AIClientEmptyResponse(
                 "AstrBot 模型返回空正文",
                 "❌ AstrBot 模型未返回有效内容",
             )
@@ -394,17 +662,172 @@ class ModelService:
             "truncated": False,
         }
 
-    async def generate(self, prompt: str, umo: str = "") -> dict:
+    @staticmethod
+    def _concise_recovery_prompt(prompt: str, length_level) -> str:
+        """预算不可调时用的同档下限精简重写提示（不改档位、不改配置）。"""
+        low = 0
+        try:
+            if length_level is not None:
+                low, _high = article_length_range(length_level)
+        except Exception:
+            low = 0
+        target = f"约 {low} 字（该档区间下限）" if low else "该档字数区间下限附近"
+        return (
+            f"{prompt}\n\n补充要求：上一条回答因达到输出上限被截断。请在满足"
+            f"上面字数区间的前提下更精简地重写，把正文压缩到{target}，删掉"
+            "重复修饰与次要铺陈，保留全部必需字段和既定格式，直接输出完整成品。"
+        )
+
+    async def _astrbot_generate_with_retry(
+        self, prompt: str, umo: str = "", max_tokens: int | None = None,
+        request_id: str = "", on_attempt=None, length_level=None,
+    ) -> dict:
+        """AstrBot Provider 与手动 API 共用同一套重试契约。
+
+        输出上限截断：可调预算的宿主按 1.5 倍提高预算重试；预算不可调或
+        能力未知的宿主用同档下限的精简重写提示重试。两类都只重试一次。
+        """
+        deadline = time.monotonic() + TOTAL_DEADLINE_SECONDS
+        last_error: Exception | None = None
+        supports_budget = self._astrbot_supports_budget()
+        budget_capability = (
+            "budget_supported" if supports_budget else "budget_unknown"
+        )
+        current_max_tokens = max_tokens
+        current_prompt = prompt
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            started = time.monotonic()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                last_error = AIClientTimeout(
+                    "AstrBot 模型调用超出总时限",
+                    "❌ AstrBot 模型生成超时，请稍后重试",
+                )
+                break
+            try:
+                result = await asyncio.wait_for(
+                    self._astrbot_generate(
+                        current_prompt, umo=umo, max_tokens=current_max_tokens
+                    ),
+                    timeout=remaining,
+                )
+            except (AIClientError, asyncio.TimeoutError) as exc:
+                if isinstance(exc, asyncio.TimeoutError):
+                    exc = AIClientTimeout(
+                        "AstrBot 模型调用超时",
+                        "❌ AstrBot 模型生成超时，请稍后重试",
+                    )
+                last_error = exc
+                retryable = is_retryable_error(exc) and attempt < MAX_ATTEMPTS
+                exc_remaining = deadline - time.monotonic()
+                can_retry = retryable and exc_remaining > MIN_ATTEMPT_SECONDS
+                next_budget = current_max_tokens
+                next_prompt = current_prompt
+                recovery_action = "none"
+                if can_retry and isinstance(exc, AIClientTruncated):
+                    candidate = (
+                        raised_output_budget(current_max_tokens)
+                        if supports_budget else current_max_tokens
+                    )
+                    if supports_budget and candidate != current_max_tokens:
+                        next_budget = candidate
+                        recovery_action = "raise_budget"
+                    else:
+                        # 预算不可调或已达上限：用同档下限精简重写，
+                        # 不把唯一一次机会浪费在完全相同的请求上。
+                        next_prompt = self._concise_recovery_prompt(
+                            prompt, length_level
+                        )
+                        recovery_action = "concise_rewrite"
+                await self._emit_attempt(on_attempt, {
+                    "request_id": request_id,
+                    "attempt": attempt,
+                    "max_attempts": MAX_ATTEMPTS,
+                    "status": "failed",
+                    "error_category": type(exc).__name__,
+                    "termination_reason": getattr(
+                        exc, "termination_reason", ""
+                    ),
+                    "request_budget": current_max_tokens,
+                    "budget_capability": budget_capability,
+                    "recovery_action": recovery_action,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                    "will_retry": can_retry,
+                })
+                if not can_retry:
+                    if isinstance(exc, AIClientTruncated):
+                        logger.warning(
+                            "[小作文生成器] AstrBot 输出上限截断已重试仍失败"
+                            "（budget=%s, capability=%s），建议用户降低一档或"
+                            "检查 Provider 输出上限",
+                            current_max_tokens, budget_capability,
+                        )
+                    raise exc
+                current_max_tokens = next_budget
+                current_prompt = next_prompt
+                continue
+            result["request_id"] = request_id
+            result["attempts"] = attempt
+            if current_max_tokens != max_tokens:
+                success_recovery = "raise_budget"
+            elif current_prompt is not prompt:
+                success_recovery = "concise_rewrite"
+            else:
+                success_recovery = "none"
+            await self._emit_attempt(on_attempt, {
+                "request_id": request_id,
+                "attempt": attempt,
+                "max_attempts": MAX_ATTEMPTS,
+                "status": "success",
+                "error_category": "",
+                "termination_reason": "",
+                "request_budget": current_max_tokens,
+                "budget_capability": budget_capability,
+                "recovery_action": success_recovery,
+                "duration_ms": int((time.monotonic() - started) * 1000),
+                "will_retry": False,
+                "model": result.get("model", ""),
+                "token_usage": result.get("token_usage"),
+                "token_available": bool(result.get("token_available")),
+            })
+            return result
+        raise last_error or AIClientError("AstrBot 模型调用失败")
+
+    @staticmethod
+    async def _emit_attempt(on_attempt, payload: dict) -> None:
+        if on_attempt is None:
+            return
+        try:
+            outcome = on_attempt(payload)
+            if hasattr(outcome, "__await__"):
+                await outcome
+        except Exception:
+            pass
+
+    async def generate(
+        self, prompt: str, umo: str = "", max_tokens: int | None = None,
+        request_id: str = "", on_attempt=None, length_level=None,
+    ) -> dict:
         if self.source == MODEL_SOURCE_ASTRBOT:
-            return await self._astrbot_generate(
-                prompt, umo=umo, system_prompt=SYSTEM_PROMPT
+            return await self._astrbot_generate_with_retry(
+                prompt,
+                umo=umo,
+                max_tokens=max_tokens,
+                request_id=request_id,
+                on_attempt=on_attempt,
+                length_level=length_level,
             )
         if self.manual_client is None:
             raise AIClientNotConfigured(
                 "手动模型未初始化",
                 "❌ 手动模型配置不可用，请到模型配置页检查",
             )
-        return await self.manual_client.generate(prompt)
+        return await self.manual_client.generate(
+            prompt,
+            max_tokens=max_tokens,
+            request_id=request_id,
+            on_attempt=on_attempt,
+        )
 
     async def summarize_search(
         self, game_name: str, raw_text: str, max_chars: int = 150,

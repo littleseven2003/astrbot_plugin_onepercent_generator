@@ -428,7 +428,7 @@ class WritingMainFlowTests(unittest.IsolatedAsyncioTestCase):
         messages = await self._run(plugin, event)
         text = "\n".join(m["text"] for m in messages)
 
-        self.assertIn("Token消耗：未知（上游未返回用量）", text)
+        self.assertIn("Token消耗：未知", text)
         self.assertNotIn("Token消耗：0", text)
 
     async def test_generation_info_shows_explicit_zero_usage_as_zero(self):

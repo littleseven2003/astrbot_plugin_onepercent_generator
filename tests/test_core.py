@@ -14,6 +14,9 @@ from astrbot_plugin_onepercent_generator.ai_client import (  # noqa: E402
     API_FORMAT_CHAT_COMPLETIONS,
     API_FORMAT_RESPONSES,
     AIClient,
+    AIClientAPIError,
+    AIClientEmptyResponse,
+    AIClientIncomplete,
     AIClientNotConfigured,
 )
 from astrbot_plugin_onepercent_generator.post_process import (  # noqa: E402
@@ -21,7 +24,10 @@ from astrbot_plugin_onepercent_generator.post_process import (  # noqa: E402
     strip_generated_title_and_game_name,
 )
 from astrbot_plugin_onepercent_generator.prompt import (  # noqa: E402
+    article_length_range,
+    article_output_tokens,
     build_main_prompt,
+    normalize_article_length_level,
     parse_activity_fields,
     parse_optional_extras,
     parse_writing_request,
@@ -67,7 +73,7 @@ class PromptAndPostProcessTests(unittest.TestCase):
         )
 
     def test_final_message_uses_user_game_name(self):
-        message = build_final_message("原神", "发售平台：PC")
+        message = build_final_message("原神", "发售平台：PC\n正文段落。")
 
         self.assertIn("游戏名称：原神", message)
         self.assertTrue(
@@ -192,7 +198,7 @@ class PromptAndPostProcessTests(unittest.TestCase):
         )
         body = message.split("---", 1)[0]
 
-        self.assertIn("游戏当时发售平台：PC、iOS、Android", body)
+        self.assertIn("游戏当时发售平台：PC / iOS / Android", body)
         self.assertIn("玩游戏的时间：20 小时", body)
         self.assertNotIn("发布前提示", message)
 
@@ -408,7 +414,58 @@ class AIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["finish_reason"], "")
 
     async def test_chat_length_finish_marks_truncated(self):
+        # 首次 finish_reason=length 触发一次统一重试并提高输出预算；第二次
+        # 正常 stop 时返回正文，attempts=2，最终结果不再是截断。
+        calls = {"n": 0}
+
         async def handler(request):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "model": "chat-model",
+                        "choices": [{
+                            "message": {"content": "被截断的正文"},
+                            "finish_reason": "length",
+                        }],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "model": "chat-model",
+                    "choices": [{
+                        "message": {"content": "完整正文"},
+                        "finish_reason": "stop",
+                    }],
+                },
+            )
+
+        client = AIClient(
+            base_url="https://example.com/v1",
+            api_key="test-key",
+            model="configured-model",
+        )
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        )
+        try:
+            result = await client.generate("生成内容")
+        finally:
+            await client.close()
+
+        self.assertEqual(result["content"], "完整正文")
+        self.assertFalse(result["truncated"])
+        self.assertEqual(result["attempts"], 2)
+        self.assertEqual(calls["n"], 2)
+
+    async def test_chat_length_persistent_raises_incomplete(self):
+        # 两次都 finish_reason=length：正文不完整绝不投递，重试一次后抛出。
+        calls = {"n": 0}
+
+        async def handler(request):
+            calls["n"] += 1
             return httpx.Response(
                 200,
                 json={
@@ -429,12 +486,11 @@ class AIClientTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(handler)
         )
         try:
-            result = await client.generate("生成内容")
+            with self.assertRaises(AIClientIncomplete):
+                await client.generate("生成内容")
         finally:
             await client.close()
-
-        self.assertTrue(result["truncated"])
-        self.assertEqual(result["finish_reason"], "length")
+        self.assertEqual(calls["n"], 2)
 
     async def test_responses_request_and_response(self):
         async def handler(request):
@@ -871,15 +927,17 @@ class ActivityFormatTests(unittest.TestCase):
         )
         self.assertIn("游戏当时发售平台：PS5", message)
 
-    def test_body_label_kept_with_natural_fallback_when_body_missing(self):
-        # 模型只返回前置字段时，固定模板保留「正文：」并给自然兜底，不出现占位符。
-        message = build_final_message(
-            "原神",
-            "游戏当时发售平台：PC\n推荐人群（理由）：喜欢探索的人",
+    def test_body_missing_raises_instead_of_generic_fallback(self):
+        # 只有元信息、没有正文时按失败处理，不再用通用文案伪装成成品。
+        from astrbot_plugin_onepercent_generator.post_process import (
+            EmptyArticleBody,
         )
-        self.assertIn("\n正文：", message)
-        self.assertNotIn("【请补充", message)
-        self.assertNotIn("标题：", message)
+
+        with self.assertRaises(EmptyArticleBody):
+            build_final_message(
+                "原神",
+                "游戏当时发售平台：PC\n推荐人群（理由）：喜欢探索的人",
+            )
 
     def test_time_conflicting_with_release_year_is_replaced(self):
         # 素材明确 2022 年发售，模型写 2018 年春天属于明显穿帮：换成发售后不久。
@@ -957,7 +1015,7 @@ class ActivityFormatTests(unittest.TestCase):
             (
                 "《塞尔达传说 王国之泪》首发平台仅 Nintendo Switch。",
                 "Nintendo Switch",
-                "Nintendo Switch",
+                "Switch",
             ),
         )
         for snippet, model_value, expected in cases:
@@ -1062,6 +1120,198 @@ class ActivityFormatTests(unittest.TestCase):
             {"许愿卡": "百分之一", "区服": "QQ", "系统": "iOS"},
         )
         self.assertEqual(parse_optional_extras("玩了 5 小时")[1], {})
+
+
+class AIClientRetryTests(unittest.IsolatedAsyncioTestCase):
+    """空正文与可恢复错误重试一次；不可恢复错误直接失败。"""
+
+    def _client(self, handler):
+        client = AIClient(
+            base_url="https://example.com/v1",
+            api_key="test-key",
+            model="test-model",
+        )
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        return client
+
+    async def test_reasoning_only_then_valid_response_retries_once(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return httpx.Response(200, json={
+                    "choices": [{
+                        "message": {
+                            "content": "",
+                            "reasoning_content": "只有推理内容",
+                        },
+                        "finish_reason": "stop",
+                    }],
+                })
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "正常正文"}}],
+            })
+
+        client = self._client(handler)
+        try:
+            result = await client.generate("生成")
+        finally:
+            await client.close()
+
+        self.assertEqual(result["content"], "正常正文")
+        self.assertEqual(calls["count"], 2)
+
+    async def test_content_blocks_are_joined_as_text(self):
+        async def handler(request):
+            return httpx.Response(200, json={
+                "choices": [{
+                    "message": {"content": [
+                        {"type": "text", "text": "第一段"},
+                        {"type": "text", "text": "第二段"},
+                    ]},
+                }],
+            })
+
+        client = self._client(handler)
+        try:
+            result = await client.generate("生成")
+        finally:
+            await client.close()
+
+        self.assertIn("第一段", result["content"])
+        self.assertIn("第二段", result["content"])
+
+    async def test_empty_twice_raises_after_one_retry(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": ""}}],
+            })
+
+        client = self._client(handler)
+        try:
+            with self.assertRaises(AIClientEmptyResponse):
+                await client.generate("生成")
+        finally:
+            await client.close()
+
+        self.assertEqual(calls["count"], 2)
+
+    async def test_rate_limit_retries_with_retry_after(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return httpx.Response(
+                    429, headers={"Retry-After": "0"},
+                    json={"error": {"code": "rate_limit_error"}},
+                )
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "重试成功"}}],
+            })
+
+        client = self._client(handler)
+        try:
+            result = await client.generate("生成")
+        finally:
+            await client.close()
+
+        self.assertEqual(result["content"], "重试成功")
+        self.assertEqual(calls["count"], 2)
+
+    async def test_auth_error_is_not_retried(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            return httpx.Response(401, json={"error": {"code": "invalid_api_key"}})
+
+        client = self._client(handler)
+        try:
+            with self.assertRaises(AIClientAPIError):
+                await client.generate("生成")
+        finally:
+            await client.close()
+
+        self.assertEqual(calls["count"], 1)
+
+    async def test_server_error_retries_once(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            return httpx.Response(503, json={"error": {"code": "server_error"}})
+
+        client = self._client(handler)
+        try:
+            with self.assertRaises(AIClientAPIError):
+                await client.generate("生成")
+        finally:
+            await client.close()
+
+        self.assertEqual(calls["count"], 2)
+
+    async def test_content_filter_is_not_retried(self):
+        calls = {"count": 0}
+
+        async def handler(request):
+            calls["count"] += 1
+            return httpx.Response(200, json={
+                "choices": [{
+                    "message": {"content": ""},
+                    "finish_reason": "content_filter",
+                }],
+            })
+
+        client = self._client(handler)
+        try:
+            with self.assertRaises(AIClientAPIError) as ctx:
+                await client.generate("生成")
+        finally:
+            await client.close()
+
+        self.assertEqual(calls["count"], 1)
+        self.assertIn("内容安全过滤", ctx.exception.user_message)
+
+
+class ArticleLengthLevelTests(unittest.TestCase):
+    """后台字数档位：归一、区间与入模文本。"""
+
+    def test_invalid_level_falls_back_to_1000(self):
+        for value in (None, "", "abc", 750, 0, -1, 99999):
+            with self.subTest(value=value):
+                self.assertEqual(normalize_article_length_level(value), 1000)
+
+    def test_valid_levels_keep_value(self):
+        for level in (500, 1000, 1500, 2000):
+            with self.subTest(level=level):
+                self.assertEqual(normalize_article_length_level(level), level)
+
+    def test_ranges_match_product_targets(self):
+        self.assertEqual(article_length_range(500), (400, 600))
+        self.assertEqual(article_length_range(1000), (800, 1200))
+        self.assertEqual(article_length_range(1500), (1200, 1800))
+        self.assertEqual(article_length_range(2000), (1600, 2400))
+        self.assertGreater(
+            article_output_tokens(2000), article_output_tokens(500)
+        )
+
+    def test_prompt_uses_selected_range(self):
+        for level, expected in (
+            (500, "400-600"),
+            (1000, "800-1200"),
+            (1500, "1200-1800"),
+            (2000, "1600-2400"),
+        ):
+            with self.subTest(level=level):
+                prompt = build_main_prompt(
+                    "测试游戏", "素材", length_level=level
+                )
+                self.assertIn(expected, prompt)
 
 
 if __name__ == "__main__":

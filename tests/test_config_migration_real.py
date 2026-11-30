@@ -18,16 +18,19 @@ from urllib.parse import parse_qs, urlsplit
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR.parent))
 
+# 与宿主无关的插件内类型先导入：即使缺少真实 AstrBot SDK，模块也能正常
+# 定义并在测试上 clean skip，而不是在类定义处因 SearchBackend 未定义报错。
+from astrbot_plugin_onepercent_generator.search_service import (  # noqa: E402
+    BackendResult,
+    SearchBackend,
+)
+
 try:
     import astrbot.api.web  # noqa: F401
     from astrbot.core.config.astrbot_config import AstrBotConfig
     from astrbot_plugin_onepercent_generator.config_center_api import ConfigCenterAPI
     from astrbot_plugin_onepercent_generator.main import OnePercentGenerator
     from astrbot_plugin_onepercent_generator.migration import MIGRATION_VERSION
-    from astrbot_plugin_onepercent_generator.search_service import (
-        BackendResult,
-        SearchBackend,
-    )
     ASTRBOT_AVAILABLE = True
 except Exception:
     ASTRBOT_AVAILABLE = False
@@ -1092,9 +1095,9 @@ class RealConfigMigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plugin2.search_service.groups, [])
         self.assertEqual(raw2["search_config"]["mode_enabled"], [])
 
-    async def test_material_prefs_default_to_direct_and_keep_explicit_summary(self):
-        # 旧默认是“AI 汇总 + 150 字”；升级后默认素材直传，只关一次；
-        # 用户之后在管理页重新开启汇总要被保留。
+    async def test_material_prefs_default_to_direct_aonly(self):
+        # 旧默认是“AI 汇总 + 150 字”。升级后只保留素材直传：
+        # 旧配置里的 summarize_enabled=true 不再有开关，也不会产生第二次模型调用。
         data = _old_config(umo="", groups=[], admin=None)
         data.update({
             "config_migration_version": MIGRATION_VERSION,
@@ -1111,24 +1114,17 @@ class RealConfigMigrationTests(unittest.IsolatedAsyncioTestCase):
         raw = self._load()
         OnePercentGenerator(Ctx(), raw)
         cfg = raw["search_config"]
-        self.assertFalse(cfg["summarize_enabled"])
+        self.assertFalse(cfg.get("summarize_enabled", False))
         self.assertEqual(cfg["material_max_chars"], 3000)
         self.assertEqual(cfg["material_max_items"], 6)
         self.assertEqual(cfg["material_snippet_chars"], 400)
-        self.assertEqual(cfg["material_prefs_version"], 1)
-
+        # 素材偏好迁移版本只迁一次，重复加载保持稳定。
         raw.save_config()
         raw2 = self._load()
         OnePercentGenerator(Ctx(), raw2)
-        self.assertFalse(raw2["search_config"]["summarize_enabled"])
         self.assertEqual(raw2["search_config"]["material_max_chars"], 3000)
+        self.assertEqual(raw2["search_config"]["material_prefs_version"], 1)
 
-        # 迁移版本已写入：用户显式开启 AI 汇总后不再被强制关闭。
-        raw2["search_config"]["summarize_enabled"] = True
-        raw2.save_config()
-        raw3 = self._load()
-        OnePercentGenerator(Ctx(), raw3)
-        self.assertTrue(raw3["search_config"]["summarize_enabled"])
 
     async def test_host_filled_defaults_with_corrupt_order_use_mode(self):
         # mode_enabled 缺失、mode_order 为数字：旧 off 与仅 API 都不能扩成

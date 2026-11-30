@@ -665,7 +665,11 @@ function draftFromState(data) {
     admins: (session.admin_users || []).map((item) => ({ ...item })),
     advanced: {
       games: (advanced.preset_games || []).join("\n"),
-      showStats: !!advanced.show_generation_stats,
+      lengthLevel: ["500", "1000", "1500", "2000"].includes(
+        String(advanced.article_length_level)
+      )
+        ? String(advanced.article_length_level)
+        : "1000",
     },
   };
 }
@@ -741,7 +745,7 @@ function captureAdvancedDraft() {
   const draft = state.drafts.advanced;
   if (!draft) return;
   draft.games = $("presetGames").value;
-  draft.showStats = $("showStats").checked;
+  draft.lengthLevel = $("articleLengthLevel").value;
 }
 async function loadState() {
   invalidateAsyncOperations();
@@ -2108,14 +2112,14 @@ function renderAdvanced() {
   if (!state.data || !state.drafts.advanced) return;
   const draft = state.drafts.advanced;
   $("presetGames").value = draft.games;
-  $("showStats").checked = draft.showStats;
+  $("articleLengthLevel").value = draft.lengthLevel || "1000";
 }
 function advancedPayload() {
   captureAdvancedDraft();
   const draft = state.drafts.advanced;
   return {
     preset_games: draft.games.split("\n").map((item) => item.trim()).filter(Boolean),
-    show_generation_stats: draft.showStats,
+    article_length_level: parseInt(draft.lengthLevel, 10) || 1000,
   };
 }
 async function saveAdvanced() {
@@ -2442,7 +2446,7 @@ function bind() {
   };
   $("presetGames").addEventListener("input", () => advancedChanged(false));
   $("presetGames").addEventListener("blur", () => advancedChanged(true));
-  $("showStats").addEventListener("change", () => advancedChanged(true));
+  $("articleLengthLevel").addEventListener("change", () => advancedChanged(true));
   // 桌面端左右两栏各自滚动。短视口或窗口刚缩放时，浏览器合成层可能
   // 收到滚轮事件却不滚动目标栏；这里只在「这次滚轮没有让目标栏移动」时
   // 按同一增量补滚，浏览器已经滚过就完全不插手，避免叠加或重复滚动。

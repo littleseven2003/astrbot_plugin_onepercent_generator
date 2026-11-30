@@ -218,18 +218,6 @@
         "default": 3,
         "hint": "统一结果与每个网页搜索源采用的条数（1-10）"
       },
-      "summarize_enabled": {
-        "description": "【高级】AI 汇总搜索素材",
-        "type": "bool",
-        "default": false,
-        "hint": "默认关闭：清洗后的搜索素材（标题、来源、链接、片段）直接交给生成模型，每次生成只调用一次写作模型。开启后先用一次模型调用把素材压成短摘要，会增加延迟与二次失真风险。"
-      },
-      "summarize_max_chars": {
-        "description": "搜索汇文字数限制",
-        "type": "int",
-        "default": 150,
-        "hint": "AI 生成或回退的搜索汇总最大字数（50-500），实际进入生成 Prompt 前强制截断"
-      },
       "timeout_ms": {
         "description": "搜索总时间预算（毫秒）",
         "type": "int",
@@ -267,12 +255,6 @@
         "invisible": true,
         "hint": "v1 把旧的默认 AI 汇总迁移为素材直传，并补齐素材预算字段；幂等。"
       },
-      "summary_input_max_chars": {
-        "description": "AI 汇总输入最大字数",
-        "type": "int",
-        "default": 6000,
-        "hint": "进入 AI 搜索汇总前的总字数预算；单条标题/摘要另有固定上限，长结果不会挤掉后续条目"
-      },
       "api_key_origin": {
         "description": "搜索 Key 绑定的服务地址（内部）",
         "type": "string",
@@ -291,9 +273,9 @@
     "invisible": true
   },
   "show_generation_stats": {
-    "description": "生成后发送统计信息",
+    "description": "【已废弃】生成信息固定随帖文发送",
     "type": "bool",
-    "hint": "统一配置中心是日常入口；此 schema 仅用于默认值、持久化和旧配置迁移。",
+    "hint": "v0.5.0 起生成信息固定为七行并随帖文发送；此字段仅保留旧配置兼容，不再影响输出。",
     "default": true,
     "invisible": true
   },
@@ -403,5 +385,11 @@
     "type": "list",
     "default": [],
     "invisible": true
+  },
+  "article_length_level": {
+    "description": "【高级】正文长度档位",
+    "type": "int",
+    "default": 1000,
+    "hint": "500 / 1000 / 1500 / 2000 四档，按档位作正文目标中值：400–600 / 800–1200 / 1200–1800 / 1600–2400 字；缺失或无效值按 1000 处理。"
   }
 }

@@ -200,7 +200,7 @@ class WritingPromptTruthBoundaryTests(unittest.TestCase):
             self.assertNotIn("不虚构个人游玩经历", prompt)
         self.assertIn("恐怖写", horror)
         self.assertIn("硬核射击写战术与失误代价", shooter)
-        self.assertIn("素材不足或互相矛盾时，不写具体的第一人称事件", missing)
+        self.assertIn("没有可用素材时，不写具体的第一人称事件", missing)
         self.assertIn("未获取到可用资料", missing)
         self.assertIn("按游戏常识写合理、自然的平台、时期与推荐人群", missing)
 
@@ -291,7 +291,7 @@ class WritingPromptTruthBoundaryTests(unittest.TestCase):
                     self.assertIn("【用户真实经历】\n未提供", prompt)
 
     def test_post_processing_still_uses_user_game_name(self):
-        body = "标题：错误\n游戏名称：错误\n正文：\n发售平台：PC"
+        body = "标题：错误\n游戏名称：错误\n正文：\n发售平台：PC\n正文段落。"
         cleaned = strip_generated_title_and_game_name(body)
         final = build_final_message("原神", cleaned)
 

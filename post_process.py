@@ -28,14 +28,23 @@ PENDING_MARKERS = {
     "游玩时间": "玩了一段时间",
     "推荐人群": "喜欢这类游戏的玩家",
 }
-BODY_FALLBACK = "这款游戏有自己的节奏，适合慢慢体验，具体感受等你自己上手。"
+# 正文只能来自模型写作；只有元信息、没有正文时按失败处理，不再用
+# 通用文案伪装成成品。
+BODY_FALLBACK = ""
+# 模型自动生成的三个前置字段允许的最大长度；用户显式提供的值不截断。
+FIELD_MAX_CHARS = {
+    # 平台按完整名称/缩写拼装后再限总长，绝不从名称中间截断。
+    "发售平台": 80,
+    "游玩时间": 20,
+    "推荐人群": 40,
+}
 
 _TAIL_LINE_RE = re.compile(
     r"^\s*(?:\*\*)?\s*(?:许愿卡牌?|游戏\s*[Ii][Dd]|账号\s*[Ii][Dd]|区服|服务器|系统)\s*(?:\*\*)?\s*[:：]"
 )
 _PLAY_TIME_LABEL_RE = re.compile(
     r"(?:玩游戏的时间|游玩时间|游戏时间|玩的时间|入坑时间|入坑的?时间)"
-    r"\s*[：:]\s*([^\n]+)"
+    r"[ \t]*[：:][ \t]*([^\n]+)"
 )
 # 明确日期：2024年8月 / 2024年8月3日。
 _PLAY_DATE_RE = re.compile(
@@ -327,6 +336,22 @@ def strip_generated_title_and_game_name(text: str) -> str:
         result,
         flags=re.MULTILINE | re.IGNORECASE,
     )
+    # 模型有时会复述活动说明后的固定括号行，拼装后会与程序模板重复。
+    # 只匹配固定说明行，不能误删正文里「这个需要加强的地方……」这类
+    # 正常表达。
+    result = re.sub(
+        r"^[ \t]*[（(]?[ \t]*这个需要加[ \t]*[，,][ \t]*"
+        r"省得新玩家不知道(?:是啥|是什么)情况[ \t]*[）)]?[ \t]*$",
+        '',
+        result,
+        flags=re.MULTILINE,
+    )
+    result = re.sub(
+        r'^\s*活动说明\s*[:：].*$',
+        '',
+        result,
+        flags=re.MULTILINE,
+    )
     return result.strip()
 
 
@@ -386,6 +411,86 @@ def _is_placeholder(value: str) -> bool:
     )
 
 
+_PLATFORM_SHORT = {
+    "Nintendo Switch 2": "Switch 2",
+    "Nintendo Switch": "Switch",
+    "PlayStation 5": "PS5",
+    "PlayStation 4": "PS4",
+    "Xbox Series X|S": "Xbox Series X|S",
+    "Xbox One": "Xbox One",
+    "PC": "PC",
+    "iOS": "iOS",
+    "Android": "Android",
+}
+
+
+def normalize_platform_value(value: str) -> str:
+    """把模型写的平台列表归一为完整平台名/常用缩写并去重。
+
+    只处理模型自动生成的字段；用户显式填写的平台不经过这里。按逗号/
+    斜杠切片，每片识别已知平台并替换为缩写，未知平台保留完整名称，
+    因此不会出现 `Xbo` 这类从名称中间截断的结果。
+    """
+    text = re.sub(r"\s+", " ", str(value or "")).strip(" 。；;,，")
+    if not text:
+        return ""
+    text = _fold_xbox_series_slash(text)
+    segments = _split_platform_tokens(text)
+    if not segments:
+        return text
+    out: list[str] = []
+    seen: set[str] = set()
+    for segment in segments:
+        segment, note = _classify_parenthetical(segment)
+        if note in {"negated", "later"}:
+            continue
+        if not segment:
+            continue
+        matched = []
+        for display, generation, aliases in _PLATFORM_DISPLAY:
+            if any(re.search(alias, segment, re.IGNORECASE) for alias in aliases):
+                matched.append((generation, display))
+        if matched:
+            for generation, display in matched:
+                if generation in seen:
+                    continue
+                seen.add(generation)
+                out.append(_PLATFORM_SHORT.get(display, display))
+            continue
+        cleaned = segment.strip(" 。；;,，")
+        key = cleaned.lower()
+        if cleaned and key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    # 总长兜底：按完整 token 拼接，不切半个平台名。
+    result = ""
+    for item in out:
+        candidate = f"{result} / {item}" if result else item
+        if len(candidate) > FIELD_MAX_CHARS["发售平台"]:
+            break
+        result = candidate
+    return result
+
+
+def limit_field_value(canonical: str, value: str) -> str:
+    """限制模型自动生成的前置字段长度，优先在句末/逗号处截断。
+
+    只用于模型输出；用户显式填写的平台、时间、推荐人群不会经过这里。
+    """
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if canonical == "发售平台":
+        return normalize_platform_value(text)
+    limit = FIELD_MAX_CHARS.get(canonical)
+    if not limit or len(text) <= limit:
+        return text
+    cut = text[:limit]
+    for separators in ("。；;！!？?", "，,、"):
+        index = max(cut.rfind(sep) for sep in separators)
+        if index >= limit // 2:
+            return cut[:index].strip()
+    return cut.rstrip("，,、；;。 ")
+
+
 def split_article(
     ai_body: str,
     has_experience: bool = False,
@@ -441,7 +546,7 @@ def split_article(
                 if canonical not in missing:
                     missing.append(canonical)
                 continue
-            prefix[canonical] = value
+            prefix[canonical] = limit_field_value(canonical, value)
             continue
 
         if skip_story:
@@ -464,10 +569,25 @@ def prepare_article_body(
     return data["body"], data["missing"]
 
 
+# 正文计数排除空白与标点，只统计实际文字，用于档位验收与统计。
+_PUNCTUATION_RE = re.compile(
+    r"[\s，。；;、！!？?,.\"'“”‘’（）()【】《》〈〉「」『』〔〕…—\-－·:：/\\|]+"
+)
+
+
+def count_article_chars(text: str) -> int:
+    """按正文文字计数，排除标题、字段行、空白和标点。"""
+    return len(_PUNCTUATION_RE.sub("", str(text or "")))
+
+
 def article_body_length(ai_body: str, has_experience: bool = False) -> int:
-    """统计清理后正文的非空白字符数，不把标题/提示算入。"""
+    """统计清理后正文的文字数（不含空白与标点）。"""
     body, _missing = prepare_article_body(ai_body, has_experience)
-    return len(re.sub(r"\s+", "", body))
+    return count_article_chars(body)
+
+
+class EmptyArticleBody(ValueError):
+    """模型只返回元信息、没有可用正文。"""
 
 
 
@@ -502,20 +622,32 @@ _PLATFORM_DISPLAY = (
     ("PlayStation 4", "ps4", (r"playstation\s*4", r"\bps4\b", r"\bps\s*4\b")),
     ("Xbox Series X|S", "xboxseries", (r"xbox\s*series", r"xboxseries")),
     ("Xbox One", "xboxone", (r"xbox\s*one", r"xboxone")),
+    ("macOS", "macos", (r"\bmacos\b", r"mac\s*os", r"苹果电脑")),
+    ("Linux", "linux", (r"\blinux\b", r"\bsteamos\b")),
     ("PC", "pc", (r"\bpc\b", r"\bsteam\b", r"\bwindows\b")),
     ("iOS", "ios", (r"\bios\b", r"\biphone\b", r"\bipad\b")),
     ("Android", "android", (r"\bandroid\b", r"安卓")),
 )
 _LAUNCH_PLATFORM_PATTERNS = (
-    re.compile(r"首发平台\s*(?:仅为|为|是|仅|包括|包含|[:：])?\s*([^\n。；;，,]+)"),
-    re.compile(r"首发于\s*([^\n。；;，,]+)"),
+    re.compile(r"首发平台[ \t]*(?:仅为|为|是|仅|包括|包含|[:：])?[ \t]*([^\n。；;]+)"),
+    re.compile(r"首发于[ \t]*([^\n。；;]+)"),
 )
-# 首发短语只修饰紧挨着的平台或连续平台列表：遇到后续动作/移植/换年就结束。
-_LAUNCH_FOLLOW_UP_RE = re.compile(
-    r"(?:并|且|随后|之后|后来|同时|又|再|次年|翌年|于\s*(?:19|20)\d{2})"
+# 首发短语只修饰紧挨着的平台或连续平台列表：遇到否定、后续动作/移植/
+# 换年就结束。分句标记既可能是「并于次年移植」这种同句补充，也可能是
+# 「PS5 版于次年推出」这种独立的后续发布分句。
+_LAUNCH_CLAUSE_BREAK_RE = re.compile(
+    r"(?:并|且|随后|之后|后来|同时|又|再|次年|翌年|版于|移植|登陆|"
+    r"于\s*(?:19|20)\d{2}|发售|上市|推出|发行|上线|"
+    r"不包括|不包含|不含|并非|而非|没有|不是)"
 )
 # 否定说法的平台不是首发依据：「首发平台不包括 PS5」不能当 PS5。
 _PLATFORM_NEGATION_RE = re.compile(r"^\s*(?:不|非|未|没有|并非|不含)")
+# 逗号后的否定分句可能以「并」开头（「并未同步发售」「并非首发」），
+# 必须在按连接词保留前缀平台之前先识别。
+_CLAUSE_NEGATION_RE = re.compile(
+    r"并非|并未|并不|并没有|而非|不是|不包括|不包含|不含|没有|"
+    r"未同步|未发售|未推出|未上市|未登陆"
+)
 _RELEASE_VERBS = re.compile(r"发售|上市|首发|推出|发行|上线")
 
 
@@ -535,11 +667,206 @@ def platform_generations(value: str) -> set[str]:
     return generations
 
 
-def extract_launch_platform(facts: str) -> str:
-    """从素材里提取明确写出的首发平台（如「首发平台仅 Nintendo Switch」）。
+def _token_platform_spans(token: str) -> list[tuple[int, str, str]]:
+    """返回 token 内按出现位置排序的（位置, 代际, 展示名）。"""
+    matches: list[tuple[int, str, str]] = []
+    for display, generation, aliases in _PLATFORM_DISPLAY:
+        positions = [
+            match.start()
+            for alias in aliases
+            if (match := re.search(alias, token, re.IGNORECASE))
+        ]
+        if positions:
+            matches.append((min(positions), generation, display))
+    matches.sort(key=lambda item: item[0])
+    return matches
 
-    只认紧跟首发短语的平台或连续平台列表：「首发于 PC 并于次年移植到
-    PS5」里的 PS5 是后续移植，不算首发平台。
+
+def _is_platform_token(token: str) -> bool:
+    """token 是否只由平台名与连接词组成。
+
+    「PS5 版于次年推出」「不包括 PS5」这类带说明或否定的 token 不是
+    首发平台，必须整段丢弃，不能把其中的平台名当首发依据。
+    """
+    if not _token_platform_spans(token):
+        return False
+    residue = token
+    for _display, _generation, aliases in _PLATFORM_DISPLAY:
+        for alias in aliases:
+            residue = re.sub(alias, " ", residue, flags=re.IGNORECASE)
+    residue = re.sub(r"[\s,，、/()（）]+", "", residue)
+    residue = re.sub(r"^(?:以及|和|及|与)+|(?:以及|和|及|与)+$", "", residue)
+    return residue.lower() in {"", "x|s", "版", "版本", "平台"}
+
+
+_PLATFORM_PAREN_RE = re.compile(r"[（(]([^（）()]*)[）)]")
+# 括号注记里明确写了移植目标（「随后移植到 PS5」）时，前一个平台本身
+# 仍是首发；只有「后续移植」「次年推出」「并非首发」这类才否定它。
+_PLATFORM_PORT_TARGET_RE = re.compile(
+    r"移植(?:到|至|去)|登陆(?:到|至)|上线(?:到|至)"
+)
+# 「同步发售」「同时上线」「首发」是首发说明，不能当成后续发布。
+_PLATFORM_SYNC_NOTE_RE = re.compile(r"同步|同时|同日|首发|一起|一同")
+# 相对延后标记优先于「同步/首发」和绝对日期：`次日同步上线`、
+# `首发后移植`、`次年推出` 都说明该平台本身不是首发。
+_PLATFORM_RELATIVE_DELAY_RE = re.compile(
+    r"随后|之后|后来|后续|次年|翌年|次日|翌日|隔日|稍后|晚些|"
+    r"明年|下一年|首发后|推出后|发售后|上市后|上线后|移植后"
+)
+_PLATFORM_ABSOLUTE_DATE_RE = re.compile(r"(?:19|20)\d{2}\s*年")
+_PLATFORM_RELEASE_NOTE_RE = re.compile(r"推出|上市|发行|上线|移植|登陆|发售")
+
+
+def _split_platform_tokens(text: str) -> list[str]:
+    """按逗号/顿号/斜杠切分平台列表，括号内的分隔符不参与切分。"""
+    tokens: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for char in str(text or ""):
+        if char in "（(":
+            depth += 1
+        elif char in "）)":
+            depth = max(0, depth - 1)
+        if char in ",，、/;；" and depth == 0:
+            item = "".join(current).strip()
+            if item:
+                tokens.append(item)
+            current = []
+            continue
+        current.append(char)
+    item = "".join(current).strip()
+    if item:
+        tokens.append(item)
+    return tokens
+
+
+def _note_date_is_later(note_text: str, reference) -> bool:
+    """注记里的日期是否晚于已知首发日。
+
+    `reference` 为素材里与发售动作同句的最早日期；没有基准时无法判断，
+    返回 False，保持「同步发售」的原口径。
+    """
+    if not reference:
+        return False
+    ref_year, ref_month, ref_day = reference
+    for _position, year, month, day in _iter_date_parts(note_text):
+        if year != ref_year:
+            if year > ref_year:
+                return True
+            continue
+        if month is None or ref_month is None:
+            continue
+        if month != ref_month:
+            if month > ref_month:
+                return True
+            continue
+        if day is not None and ref_day is not None and day > ref_day:
+            return True
+    return False
+
+
+def _classify_parenthetical(
+    token: str, reference_date=None
+) -> tuple[str, str]:
+    """去掉括号注记并返回其语义。
+
+    语义：`annotation` 普通注记（如「（Steam）」）；`port_target` 前一个
+    平台后续移植到别处（本身仍是首发）；`later` 该平台本身后续推出或移植；
+    `negated` 该平台被否定。空字符串表示没有括号注记。
+    """
+    notes = _PLATFORM_PAREN_RE.findall(token)
+    if not notes:
+        return token, ""
+    note_text = " ".join(notes)
+    stripped = _PLATFORM_PAREN_RE.sub(" ", token).strip()
+    if _CLAUSE_NEGATION_RE.search(note_text):
+        return stripped, "negated"
+    if _PLATFORM_PORT_TARGET_RE.search(note_text):
+        return stripped, "port_target"
+    if _PLATFORM_RELATIVE_DELAY_RE.search(note_text):
+        return stripped, "later"
+    if _PLATFORM_SYNC_NOTE_RE.search(note_text):
+        # 带日期的同步发售：日期晚于已知首发日时按后续发布处理；
+        # 同日或没有更早基准时仍按首发说明保留。
+        if _note_date_is_later(note_text, reference_date):
+            return stripped, "later"
+        return stripped, "annotation"
+    if _PLATFORM_ABSOLUTE_DATE_RE.search(note_text):
+        return stripped, "later"
+    if _PLATFORM_RELEASE_NOTE_RE.search(note_text):
+        return stripped, "later"
+    return stripped, "annotation"
+
+
+def _fold_xbox_series_slash(text: str) -> str:
+    """把「Xbox Series X/S」折成完整名称，避免按斜杠切成 `Xbox Series X` + `S`。"""
+    return re.sub(
+        r"xbox\s*series\s*x\s*[/|]\s*s",
+        "Xbox Series X|S",
+        str(text or ""),
+        flags=re.IGNORECASE,
+    )
+
+
+def _platforms_in_list(text: str, reference_date=None) -> list[str]:
+    """按完整 token 解析平台列表；遇到否定或后续发布分句就停止。
+
+    逗号切分后逐个 token 判定：否定分句（「不包括 PS5」）与后续发布
+    分句（「PS5 版于次年推出」）都不属于首发列表；同句内的「PC、PS4
+    并于次年移植」只取标记前的平台。括号内日期晚于 `reference_date`
+    时按后续发布处理。
+    """
+    text = _fold_xbox_series_slash(text)
+    tokens = _split_platform_tokens(text)
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for index, token in enumerate(tokens):
+        token = re.sub(r"^(?:以及|和|及|与)[ \t]*", "", token)
+        token, note = _classify_parenthetical(token, reference_date)
+        if note in {"negated", "later"}:
+            # 括号只否定当前平台；后面的平台仍在首发列表里，继续读取。
+            continue
+        if not token:
+            break
+        stop_after = False
+        break_match = _LAUNCH_CLAUSE_BREAK_RE.search(token)
+        if break_match:
+            prefix = token[: break_match.start()].strip()
+            marker = break_match.group(0)
+            suffix = token[break_match.start():]
+            # 逗号之后的分句：否定分句（「并未同步发售」「并非首发」）
+            # 整段丢弃；只有「并/且/同时」这种紧接前文的并列词才能把
+            # 标记前的平台算进首发；其余标记说明该 token 是后续发布。
+            if index > 0 and (
+                _CLAUSE_NEGATION_RE.search(suffix)
+                or marker not in {"并", "且", "同时"}
+            ):
+                break
+            if not prefix:
+                break
+            # 同句补充（「PS4 并于次年移植」「PS4 同时发售」）只截掉
+            # 标记之后的说明。
+            token = prefix
+            stop_after = True
+        if not _is_platform_token(token):
+            # 已经读到平台后遇到正文说明（如「游戏于次年发售」）就停止，
+            # 不能继续吞掉后文里的平台名。
+            break
+        # 同一 token 里按出现顺序保留平台（PS4 以及 PS5）。
+        for _position, generation, display in _token_platform_spans(token):
+            if generation not in seen:
+                seen.add(generation)
+                found.append((generation, display))
+        if stop_after:
+            break
+    return [display for _generation, display in found]
+
+
+def extract_launch_platform(facts: str) -> str:
+    """从素材里提取明确写出的首发平台（支持中文顿号与英文逗号列表）。
+
+    只认紧跟首发短语的平台列表：「首发于 PC 并于次年移植到 PS5」里的
+    PS5 是后续移植，不算首发平台。
     """
     text = str(facts or "")
     for pattern in _LAUNCH_PLATFORM_PATTERNS:
@@ -548,22 +875,10 @@ def extract_launch_platform(facts: str) -> str:
             # 「不包括 / 不含 / 非」是排除说法，不能当首发依据，继续找正例。
             if _PLATFORM_NEGATION_RE.match(candidate):
                 continue
-            candidate = _normalize_platform_text(
-                _LAUNCH_FOLLOW_UP_RE.split(candidate)[0]
-            )
-            found = []
-            for display, _generation, aliases in _PLATFORM_DISPLAY:
-                positions = [
-                    match.start()
-                    for alias in aliases
-                    if (match := re.search(alias, candidate, re.IGNORECASE))
-                ]
-                if positions:
-                    found.append((min(positions), display))
+            reference_date = _launch_reference_date(text, match.start())
+            found = _platforms_in_list(candidate, reference_date)
             if found:
-                # 按素材里出现的先后顺序输出平台列表。
-                found.sort()
-                return " / ".join(display for _position, display in found)
+                return " / ".join(found)
     return ""
 
 
@@ -577,6 +892,133 @@ def _iter_date_parts(text: str):
                 int(match.group(2)) if match.group(2) else None,
                 int(match.group(3)) if match.group(3) else None,
             )
+
+
+def _mask_parentheticals(text: str) -> str:
+    """把括号内容替换为等长空格，字符位置保持不变。"""
+    return _PLATFORM_PAREN_RE.sub(lambda match: " " * len(match.group(0)), text)
+
+
+def _iter_parentheticals(text: str):
+    for match in _PLATFORM_PAREN_RE.finditer(text):
+        yield match.start(), match.end(), match.group(1)
+
+
+def _parenthetical_is_launch_note(note_text: str) -> bool:
+    """括号注记是否说明本作同步首发（其日期可作为首发基准）。"""
+    if _CLAUSE_NEGATION_RE.search(note_text):
+        return False
+    if _PLATFORM_PORT_TARGET_RE.search(note_text):
+        return False
+    if _PLATFORM_RELATIVE_DELAY_RE.search(note_text):
+        return False
+    return bool(_PLATFORM_SYNC_NOTE_RE.search(note_text))
+
+
+def _sentence_spans(text: str) -> list[tuple[int, int]]:
+    """按句号/分号/换行切句，返回每句的起止位置。"""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for match in re.finditer(r"[。；;\n]", text):
+        spans.append((start, match.start()))
+        start = match.end()
+    spans.append((start, len(text)))
+    return spans
+
+
+def _clause_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """按逗号/分号切分句；顿号与括号内的逗号不切分。"""
+    spans: list[tuple[int, int]] = []
+    clause_start = start
+    depth = 0
+    for index in range(start, end):
+        char = text[index]
+        if char in "（(":
+            depth += 1
+        elif char in "）)":
+            depth = max(0, depth - 1)
+        elif char in "，,;" and depth == 0:
+            spans.append((clause_start, index))
+            clause_start = index + 1
+    spans.append((clause_start, end))
+    return spans
+
+
+def _reference_candidates(sentence_text: str, offset: int):
+    """分句里可作首发基准的日期（忽略括号内容，计入同步首发注记）。"""
+    candidates = [
+        (offset + item_position, year, month, day)
+        for item_position, year, month, day in _iter_date_parts(
+            _mask_parentheticals(sentence_text)
+        )
+    ]
+    for paren_start, _paren_end, note_text in _iter_parentheticals(sentence_text):
+        if not _parenthetical_is_launch_note(note_text):
+            continue
+        for item_position, year, month, day in _iter_date_parts(note_text):
+            candidates.append(
+                (offset + paren_start + item_position, year, month, day)
+            )
+    return candidates
+
+
+# 本作首发事件只认「首发/发售/上市/发行/推出」；前作、预告、试玩、众筹、
+# 资料片、DLC 等日期不属于本作首发，不能进入比较基准。
+_LAUNCH_EVENT_VERBS = re.compile(r"首发|发售|上市|发行|推出")
+_NON_LAUNCH_CLAUSE_RE = re.compile(
+    r"前作|续作|预告|试玩|众筹|资料片|DLC|扩展|资料包|公布|演示|Demo",
+    re.IGNORECASE,
+)
+
+
+def _launch_event_dates(text: str):
+    """收集本作首发事件所在分句的日期（同句与跨句共用同一筛选）。"""
+    dates = []
+    for sentence_start, sentence_end in _sentence_spans(text):
+        for clause_start, clause_end in _clause_spans(
+            text, sentence_start, sentence_end
+        ):
+            clause = text[clause_start:clause_end]
+            if not _LAUNCH_EVENT_VERBS.search(clause):
+                continue
+            if _NON_LAUNCH_CLAUSE_RE.search(clause):
+                continue
+            dates.extend(_reference_candidates(clause, clause_start))
+    return dates
+
+
+def _pick_launch_reference(dates):
+    """先取最早年份，再取该年精度最高的日期，同精度取最早月日。"""
+    if not dates:
+        return None
+    earliest_year = min(item[1] for item in dates)
+    same_year = [item for item in dates if item[1] == earliest_year]
+
+    def precision(item):
+        _position, _year, month, day = item
+        return 3 if day is not None else 2 if month is not None else 1
+
+    best_precision = max(precision(item) for item in same_year)
+    precise = [
+        item for item in same_year if precision(item) == best_precision
+    ]
+    best = min(
+        precise, key=lambda item: (item[2] or 0, item[3] or 0, item[0])
+    )
+    return best[1], best[2], best[3]
+
+
+def _launch_reference_date(
+    text: str, position: int
+) -> tuple[int, int | None, int | None] | None:
+    """从整份素材里筛出本作首发事件，再按年份与精度取比较基准。
+
+    同句与跨句共用 `_launch_event_dates`：只保留含首发/发售/上市/发行/
+    推出且不含前作、预告、试玩、众筹、资料片等非本作首发事件的分句，
+    因此资料片上线、试玩版上线、众筹启动等日期不会顶替首发日。选中
+    事件内最早年份，再在同年内优先完整日期，最后取最早月日。
+    """
+    return _pick_launch_reference(_launch_event_dates(text))
 
 
 def extract_release_date(facts: str) -> tuple[int, int | None, int | None] | None:
@@ -635,9 +1077,9 @@ def _resolve_platform(prefix: dict, explicit: str, facts: str) -> str:
         model_generations = platform_generations(model_value)
         # 素材明确首发平台时，模型写的代际必须落在素材范围内：素材只有
         # Switch 2 就不能放行 Switch，只有 Xbox One 就不能放行 Series。
-        if fact_generations and (
-            not model_generations or not model_generations <= fact_generations
-        ):
+        if fact_generations and model_generations != fact_generations:
+            # 素材明确给出首发平台时，模型列表必须与素材完全一致；
+            # 缺项、多项或代际错误都改用素材的完整列表。
             return fact_value
     return model_value
 
@@ -721,7 +1163,10 @@ def build_final_message(
         lines.append(f"{PREFIX_LABELS[label]}：{value or PENDING_MARKERS[label]}")
     content = "\n".join(lines)
     # 官方模板：正文标签与首段同一行，后续段落保留原有换行。
-    content += "\n正文：" + (data["body"].lstrip() if data["body"] else BODY_FALLBACK)
+    body_text = data["body"].lstrip()
+    if not body_text.strip() or count_article_chars(body_text) <= 0:
+        raise EmptyArticleBody("模型输出只有元信息或标点，没有可用正文")
+    content += "\n正文：" + body_text
     tail = []
     for label in OPTIONAL_TAIL_FIELDS:
         value = str((extras or {}).get(label) or "").strip()

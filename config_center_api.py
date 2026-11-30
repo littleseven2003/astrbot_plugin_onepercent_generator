@@ -8,6 +8,7 @@ import time
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .prompt import normalize_article_length_level
 from .config_center import ConfigCenter, _safe_list, parse_umo, session_entry_error
 from .migration import (
     SEARCH_MATERIAL_PREFS_VERSION,
@@ -180,9 +181,6 @@ class ConfigCenterAPI:
                 "result_count": int(search_cfg.get("result_count", 3) or 3),
                 "timeout_ms": int(search_cfg.get("timeout_ms", 8000) or 8000),
                 "per_backend_timeout_ms": int(search_cfg.get("per_backend_timeout_ms", 0) or 0),
-                "summary_input_max_chars": int(search_cfg.get("summary_input_max_chars", 6000) or 6000),
-                "summarize_enabled": bool(search_cfg.get("summarize_enabled", False)),
-                "summarize_max_chars": int(search_cfg.get("summarize_max_chars", 150) or 150),
                 "material_max_chars": int(search_cfg.get("material_max_chars", 3000) or 3000),
                 "material_max_items": int(search_cfg.get("material_max_items", 6) or 6),
                 "material_snippet_chars": int(search_cfg.get("material_snippet_chars", 400) or 400),
@@ -244,6 +242,9 @@ class ConfigCenterAPI:
                 "preset_games": list(self.plugin.config.get("preset_games", [])),
                 "show_generation_stats": bool(
                     self.plugin.config.get("show_generation_stats", True)
+                ),
+                "article_length_level": normalize_article_length_level(
+                    self.plugin.config.get("article_length_level", 1000)
                 ),
             },
             "stats_started_at": self.plugin.stats_store._data.get("started_at"),
@@ -640,9 +641,16 @@ class ConfigCenterAPI:
             games = data.get("preset_games", [])
             if not isinstance(games, list):
                 raise ValueError("预设游戏必须是列表")
+            raw_level = data.get(
+                "article_length_level",
+                self.plugin.config.get("article_length_level", 1000),
+            )
+            # 与启动读取共用同一条归一规则：500.9 等非整数一律回退 1000。
+            level = normalize_article_length_level(raw_level)
             return {
                 "preset_games": [str(x).strip() for x in games if str(x).strip()],
                 "show_generation_stats": bool(data.get("show_generation_stats", True)),
+                "article_length_level": level,
             }
         if section == "identity":
             return await self._identity_update(data)
@@ -695,9 +703,6 @@ class ConfigCenterAPI:
             "result_count": _int_value(data, "result_count", 1, 10),
             "timeout_ms": _int_value(data, "timeout_ms", 1000, 60000),
             "per_backend_timeout_ms": _int_value(data, "per_backend_timeout_ms", 0, 60000),
-            "summary_input_max_chars": _int_value(data, "summary_input_max_chars", 200, 50000),
-            "summarize_enabled": bool(data.get("summarize_enabled", old.get("summarize_enabled", False))),
-            "summarize_max_chars": _int_value(data, "summarize_max_chars", 20, 1000),
             "material_max_chars": _int_with_default(
                 data, old, "material_max_chars", 3000, 1000, 6000
             ),
@@ -945,8 +950,8 @@ class ConfigCenterAPI:
             self.plugin.preset_games = list(
                 self.plugin.config.get("preset_games", [])
             )
-            self.plugin.show_generation_stats = bool(
-                self.plugin.config.get("show_generation_stats", True)
+            self.plugin.article_length_level = normalize_article_length_level(
+                self.plugin.config.get("article_length_level", 1000)
             )
 
     async def model_models(self):
