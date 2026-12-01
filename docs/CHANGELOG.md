@@ -7,6 +7,8 @@
 - 所有来源继续共用 12s 可取消全程时限、5 MiB 上限、真实解码/像素限制、HTTPS 白名单与越权跳转拒绝；日志区分无同名、无许可、请求失败、无有效图片与超时，不记录正文/凭据/身份。
 - 文档明确 TapTap、小黑盒等论坛来源待可核实站外取图接口或权利方授权，本轮不抓用户帖子、登录页、私有接口，也不绕反爬。
 
+- 复审加固：下载逐跳绑定来源（Steam 每一跳必须仍是入选 appid 的官方应用封面路径，跨 appid 跳转直接拒绝后走有界回退；Commons 下载拒绝任何重定向）；Commons 仅接受 CC0/Public Domain 或带明确版本的 CC BY/CC BY-SA，需署名的许可必须有作者，并在同一图片节点给出作者、规范许可链接与 Commons 文件说明页，截断不切掉必要链接。
+
 ## v0.5.1 - 未发布
 
 - 修正「频繁提示 AI 回答达到最大输出长度而被截断」：把仅出现在泛化 `incomplete`、`pause_turn`、`failed`、内容过滤、上下文窗口或拒答里的终止，与真正的输出上限截断（Chat Completions `finish_reason=length`、Responses `incomplete_details.reason=max_output_tokens`、Anthropic `stop_reason=max_tokens`、AstrBot 原始 Provider 的 MAX_TOKENS/length）分开；只有输出上限截断会进入既有的一次统一重试，泛化未完成不再误报为最大输出截断。

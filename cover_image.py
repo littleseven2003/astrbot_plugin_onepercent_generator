@@ -16,11 +16,12 @@ HTTPS 白名单与越权跳转拒绝。任一步失败都返回 None，由投递
 """
 
 import asyncio
+import html
 import io
 import logging
 import re
 import time
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 import httpx
 
@@ -247,10 +248,48 @@ def _strip_html(value: str) -> str:
     return text[:160]
 
 
-def _commons_license_name(metadata: dict) -> str:
-    """从 extmetadata 取明确许可名；未知或非自由许可返回空字符串。"""
+MAX_CREDIT_CHARS = 300
+
+
+def _canonical_license(text: str):
+    """把明确可复用的许可归一为 (名称, 许可链接, 是否需署名)。"""
+    lowered = str(text or "").strip().lower()
+    if not lowered or any(m in lowered for m in _NON_FREE_MARKERS):
+        return None
+    if "cc0" in lowered or "cc-0" in lowered or "cc zero" in lowered:
+        return {
+            "name": "CC0 1.0",
+            "url": "https://creativecommons.org/publicdomain/zero/1.0/",
+            "attribution": False,
+        }
+    if "public domain" in lowered or lowered in {"pd", "pd-us", "publicdomain"}:
+        return {
+            "name": "Public Domain",
+            "url": "https://creativecommons.org/publicdomain/mark/1.0/",
+            "attribution": False,
+        }
+    match = re.search(r"cc[\s-]*by([\s-]*sa)?[\s-]*(\d+\.\d+)", lowered)
+    if not match:
+        return None
+    share_alike = bool(match.group(1))
+    version = match.group(2)
+    if share_alike:
+        return {
+            "name": f"CC BY-SA {version}",
+            "url": f"https://creativecommons.org/licenses/by-sa/{version}/",
+            "attribution": True,
+        }
+    return {
+        "name": f"CC BY {version}",
+        "url": f"https://creativecommons.org/licenses/by/{version}/",
+        "attribution": True,
+    }
+
+
+def _commons_license(metadata: dict):
+    """只接受明确可复用的许可；返回 {name,url,attribution} 或 None。"""
     if not isinstance(metadata, dict):
-        return ""
+        return None
 
     def value(key: str) -> str:
         entry = metadata.get(key)
@@ -261,21 +300,40 @@ def _commons_license_name(metadata: dict) -> str:
     short = value("LicenseShortName")
     full = value("License")
     usage = value("UsageTerms")
-    candidate = short or full or usage
-    lowered = " ".join([short, full, usage]).lower()
-    if not candidate:
-        return ""
-    if any(marker in lowered for marker in _NON_FREE_MARKERS):
-        return ""
-    return candidate
+    license_info = _canonical_license(short or full or usage)
+    if not license_info:
+        return None
+    if any(marker in " ".join([short, full, usage]).lower()
+           for marker in _NON_FREE_MARKERS):
+        return None
+    attribution_flag = value("AttributionRequired").strip().lower()
+    if attribution_flag in {"true", "1", "yes"}:
+        license_info["attribution"] = True
+    return license_info
 
 
-def _format_credit(title: str, license_name: str, artist: str, source_url: str) -> str:
-    parts = [f"配图：{title}", license_name]
-    if artist:
-        parts.append(artist)
-    parts.append(f"来源：{source_url}")
-    return "｜".join(parts)[:300]
+def _commons_source_page(title: str, description_url) -> str:
+    if (
+        isinstance(description_url, str)
+        and description_url.startswith("https://commons.wikimedia.org/wiki/File:")
+    ):
+        return description_url
+    safe = quote(title.replace(" ", "_"), safe="()_,.-")
+    return f"https://commons.wikimedia.org/wiki/File:{safe}"
+
+
+def _format_credit(title: str, license_name: str, license_url: str,
+                   artist: str, source_page: str) -> str:
+    """署名同时带作者、许可链接与 Commons 文件说明页；不截断链接。"""
+    suffix = f"｜{license_name}｜{license_url}｜来源：{source_page}"
+    prefix = "配图："
+    body = "｜".join(part for part in (title, artist) if part)
+    room = MAX_CREDIT_CHARS - len(prefix) - len(suffix)
+    if room < 0:
+        room = 0
+    if len(body) > room:
+        body = body[:room].rstrip("｜")
+    return prefix + body + suffix
 
 
 async def _get_json(client, url: str, deadline: float):
@@ -348,16 +406,16 @@ async def _steam_appdetails(client, appid: int, deadline: float):
 
 
 async def _steam_cover_candidates(game_name: str, client, deadline: float):
-    """返回 (候选图片地址列表, 原因)。ID 必须经 appdetails 确认本体 game。"""
+    """返回 (候选图片地址列表, appid, 原因)。ID 必须经 appdetails 确认本体。"""
     appids = await _steam_match_appids(game_name, client, deadline)
     if len(appids) != 1:
-        return [], "no_same_name"
+        return [], None, "no_same_name"
     appid = appids[0]
     data = await _steam_appdetails(client, appid, deadline)
     if not isinstance(data, dict):
-        return [], "request_failed"
+        return [], appid, "request_failed"
     if str(data.get("type") or "").strip().lower() != "game":
-        return [], "no_same_name"
+        return [], appid, "no_same_name"
     urls: list[str] = []
     header = data.get("header_image")
     if isinstance(header, str) and _is_steam_cover_url(header, appid):
@@ -366,8 +424,8 @@ async def _steam_cover_candidates(game_name: str, client, deadline: float):
     if _is_steam_cover_url(legacy, appid) and legacy not in urls:
         urls.append(legacy)
     if not urls:
-        return [], "no_valid_image"
-    return urls[:2], ""
+        return [], appid, "no_valid_image"
+    return urls[:2], appid, ""
 
 
 def _wikidata_claim_ids(entity: dict, prop: str) -> list[str]:
@@ -431,18 +489,31 @@ def _commons_image_from_payload(payload, filename: str):
         metadata = info.get("extmetadata") or {}
         if not isinstance(url, str) or not _is_commons_image_url(url):
             return None
-        license_name = _commons_license_name(metadata)
-        if not license_name:
+        license_info = _commons_license(metadata)
+        if not license_info:
             return None
         artist = ""
         artist_entry = metadata.get("Artist") if isinstance(metadata, dict) else None
         if isinstance(artist_entry, dict):
             artist = _strip_html(artist_entry.get("value", ""))
+        artist = html.unescape(artist).strip()
+        if license_info["attribution"] and not artist:
+            # 需要署名的许可缺作者：不能履行署名，跳过。
+            return None
         title = filename
         if title.lower().startswith("file:"):
             title = title[5:].strip()
-        credit = _format_credit(title, license_name, artist, url)
-        return {"url": url, "credit": credit}
+        source_page = _commons_source_page(title, info.get("descriptionurl"))
+        credit = _format_credit(
+            title, license_info["name"], license_info["url"], artist, source_page
+        )
+        return {
+            "url": url,
+            "credit": credit,
+            "license": license_info["name"],
+            "license_url": license_info["url"],
+            "source_page": source_page,
+        }
     return None
 
 
@@ -549,14 +620,35 @@ async def _fetch_once(client, url: str):
     return status, headers, data or b"", too_large
 
 
-async def _download_url(client, url: str, deadline: float) -> bytes | None:
-    """按跳转与大小/类型/真实图像限制下载一个白名单地址；失败返回 None。"""
+def _steam_download_validator(appid: int):
+    """Steam 每一跳都必须仍是该 appid 的官方应用封面路径。"""
+    return lambda candidate: _is_steam_cover_url(candidate, appid)
+
+
+def _preset_download_validator(url: str):
+    parsed = urlparse(url)
+    if parsed.hostname in STEAM_IMAGE_HOSTS:
+        match = re.search(r"/steam/apps/(\d+)/", parsed.path)
+        if match:
+            return _steam_download_validator(int(match.group(1)))
+    return _is_allowed_url
+
+
+def _commons_download_validator(expected_url: str):
+    """Commons 下载不接受任何重定向到其它文件/站点。"""
+    return lambda candidate: candidate == expected_url and _is_commons_image_url(candidate)
+
+
+async def _download_url(client, url: str, deadline: float,
+                        validator=None) -> bytes | None:
+    """按跳转与大小/类型/真实图像限制下载；validator 逐跳校验来源身份。"""
+    check = validator or _is_allowed_url
     for _ in range(MAX_REDIRECTS + 1):
         if _remaining(deadline) <= 0:
             logger.info("[小作文生成器] 配图下载超出全程时限，放弃")
             return None
-        if not _is_allowed_url(url):
-            logger.warning("[小作文生成器] 配图地址不在白名单: %s", url)
+        if not check(url):
+            logger.warning("[小作文生成器] 配图跳转后来源不符，已拒绝: %s", url)
             return None
         status, headers, data, too_large = await _fetch_once(client, url)
         if _remaining(deadline) <= 0:
@@ -590,10 +682,10 @@ async def _download_url(client, url: str, deadline: float) -> bytes | None:
     return None
 
 
-async def _safe_download(client, url: str, deadline: float):
+async def _safe_download(client, url: str, deadline: float, validator=None):
     """单个候选下载失败不影响后续来源；取消异常照常向上传播。"""
     try:
-        return await _download_url(client, url, deadline)
+        return await _download_url(client, url, deadline, validator=validator)
     except Exception as exc:
         logger.info("[小作文生成器] 配图下载异常（%s）", type(exc).__name__)
         return None
@@ -620,17 +712,26 @@ async def fetch_cover(game_name: str, client=None) -> dict | None:
             if not _is_allowed_url(preset):
                 logger.warning("[小作文生成器] 预设封面不在白名单: %s", preset)
             else:
-                data = await _safe_download(client, preset, deadline)
+                data = await _safe_download(
+                    client, preset, deadline,
+                    validator=_preset_download_validator(preset),
+                )
                 if data is not None:
                     return {"image": data, "credit": ""}
         # Steam 官方
-        steam_urls, reason = await _steam_cover_candidates(
+        steam_urls, steam_appid, reason = await _steam_cover_candidates(
             game_name, client, deadline
         )
         if not steam_urls:
             logger.info("[小作文生成器] Steam 未取到可用封面（%s）", reason)
+        steam_validator = (
+            _steam_download_validator(steam_appid)
+            if steam_appid is not None else None
+        )
         for url in steam_urls:
-            data = await _safe_download(client, url, deadline)
+            data = await _safe_download(
+                client, url, deadline, validator=steam_validator
+            )
             if data is not None:
                 return {"image": data, "credit": ""}
             logger.info("[小作文生成器] Steam 封面下载失败，尝试下一候选")
@@ -642,7 +743,10 @@ async def fetch_cover(game_name: str, client=None) -> dict | None:
                 (commons or {}).get("reason", "no_valid_image"),
             )
             return None
-        data = await _safe_download(client, commons["url"], deadline)
+        data = await _safe_download(
+            client, commons["url"], deadline,
+            validator=_commons_download_validator(commons["url"]),
+        )
         if data is None:
             return None
         return {"image": data, "credit": str(commons.get("credit") or "")}

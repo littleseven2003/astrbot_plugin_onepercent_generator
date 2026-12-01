@@ -102,15 +102,20 @@ def _wikidata_entities(**by_id):
     return _Resp(payload={"entities": by_id})
 
 
-def _commons(license_name="CC0", artist="Example Author"):
+def _commons(license_name="CC0", artist="Example Author",
+             descriptionurl=None, attribution=None):
     extmetadata = {
         "LicenseShortName": {"value": license_name},
         "Artist": {"value": artist},
     }
-    return _Resp(payload={"query": {"pages": {"1": {"imageinfo": [{
-        "url": COMMONS_URL,
-        "extmetadata": extmetadata,
-    }]}}}})
+    if attribution is not None:
+        extmetadata["AttributionRequired"] = {
+            "value": "true" if attribution else "false"
+        }
+    info = {"url": COMMONS_URL, "extmetadata": extmetadata}
+    if descriptionurl is not None:
+        info["descriptionurl"] = descriptionurl
+    return _Resp(payload={"query": {"pages": {"1": {"imageinfo": [info]}}}})
 
 
 class SteamCoverTests(unittest.IsolatedAsyncioTestCase):
@@ -141,6 +146,34 @@ class SteamCoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["image"], IMG_PNG)
         self.assertEqual(client.calls[2], STEAM_HEADER)
         self.assertEqual(client.calls[3], LEGACY_HEADER)
+
+    async def test_cross_appid_redirect_rejected_then_legacy(self):
+        other = ("https://shared.fastly.steamstatic.com/store_item_assets/"
+                 "steam/apps/9999/header.jpg")
+        client = _Client([
+            _steam_search([{"type": "app", "name": "Hades", "id": 1145360}]),
+            _appdetails(1145360, "game", STEAM_HEADER),
+            _Resp(status=302, headers={"location": other}),
+            _image(IMG_PNG),
+        ])
+        result = await fetch_cover("Hades", client=client)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["image"], IMG_PNG)
+        # 跨 appid 跳转在发起请求前被拒绝，回退到本 appid 的旧 CDN。
+        self.assertFalse(any("/9999/" in c for c in client.calls))
+        self.assertEqual(client.calls[3], LEGACY_HEADER)
+
+    async def test_cross_appid_redirect_on_both_candidates_returns_none(self):
+        other = ("https://shared.fastly.steamstatic.com/store_item_assets/"
+                 "steam/apps/9999/header.jpg")
+        client = _Client([
+            _steam_search([{"type": "app", "name": "Hades", "id": 1145360}]),
+            _appdetails(1145360, "game", STEAM_HEADER),
+            _Resp(status=302, headers={"location": other}),
+            _Resp(status=302, headers={"location": other}),
+        ])
+        self.assertIsNone(await fetch_cover("Hades", client=client))
+        self.assertFalse(any("/9999/" in c for c in client.calls))
 
     async def test_dlc_appdetails_is_not_used(self):
         client = _Client([
@@ -218,6 +251,64 @@ class CommonsCoverTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(await fetch_cover("Hades", client=client))
 
+    async def test_commons_redirect_rejected(self):
+        other = ("https://upload.wikimedia.org/wikipedia/commons/9/9b/"
+                 "Other_file.jpg")
+        client = _Client(
+            self._steam_blocked() + [
+                _wikidata_search("Q1"),
+                _wikidata_search(),
+                _wikidata_entities(Q1=_entity("Hades", "a.jpg")),
+                _commons(),
+                _Resp(status=302, headers={"location": other}),
+            ]
+        )
+        self.assertIsNone(await fetch_cover("Hades", client=client))
+        self.assertFalse(any("Other_file" in c for c in client.calls))
+
+    async def test_custom_license_rejected(self):
+        client = _Client(
+            self._steam_blocked() + [
+                _wikidata_search("Q1"),
+                _wikidata_search(),
+                _wikidata_entities(Q1=_entity("Hades", "a.jpg")),
+                _commons(license_name="Custom license"),
+            ]
+        )
+        self.assertIsNone(await fetch_cover("Hades", client=client))
+
+    async def test_cc_by_sa_without_author_rejected(self):
+        client = _Client(
+            self._steam_blocked() + [
+                _wikidata_search("Q1"),
+                _wikidata_search(),
+                _wikidata_entities(Q1=_entity("Hades", "a.jpg")),
+                _commons(license_name="CC BY-SA 4.0", artist="",
+                         attribution=True),
+            ]
+        )
+        self.assertIsNone(await fetch_cover("Hades", client=client))
+
+    async def test_cc_by_sa_credit_has_author_license_and_file_page(self):
+        page = "https://commons.wikimedia.org/wiki/File:Hades_cover.jpg"
+        client = _Client(
+            self._steam_blocked() + [
+                _wikidata_search("Q1"),
+                _wikidata_search(),
+                _wikidata_entities(Q1=_entity("Hades", "a.jpg")),
+                _commons(license_name="CC BY-SA 4.0",
+                         artist="Maddy Makes Games",
+                         descriptionurl=page, attribution=True),
+                _image(IMG_JPEG, "image/jpeg"),
+            ]
+        )
+        result = await fetch_cover("Hades", client=client)
+        self.assertIsNotNone(result)
+        credit = result["credit"]
+        self.assertIn("Maddy Makes Games", credit)
+        self.assertIn("https://creativecommons.org/licenses/by-sa/4.0/", credit)
+        self.assertIn(page, credit)
+
     async def test_both_sources_fail_returns_none(self):
         client = _Client(
             self._steam_blocked() + [
@@ -225,6 +316,21 @@ class CommonsCoverTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
         self.assertIsNone(await fetch_cover("Hades", client=client))
+
+
+class CreditFormatTests(unittest.TestCase):
+    def test_truncation_keeps_required_links(self):
+        from astrbot_plugin_onepercent_generator.cover_image import (
+            _format_credit,
+        )
+        page = "https://commons.wikimedia.org/wiki/File:" + "a" * 200
+        credit = _format_credit(
+            "t" * 200, "CC BY-SA 4.0",
+            "https://creativecommons.org/licenses/by-sa/4.0/",
+            "a" * 200, page,
+        )
+        self.assertIn("https://creativecommons.org/licenses/by-sa/4.0/", credit)
+        self.assertIn(page, credit)
 
 
 class AttributionDeliveryTests(unittest.IsolatedAsyncioTestCase):
