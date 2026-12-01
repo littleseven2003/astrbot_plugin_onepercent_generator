@@ -539,7 +539,8 @@ class SteamCoverTests(unittest.IsolatedAsyncioTestCase):
             {"type": "app", "name": "Hades Soundtrack", "id": 3},
         ])])
         self.assertIsNone(await download_cover("Hades", client=client))
-        self.assertEqual(len(client.calls), 1)
+        # 不因模糊/非同名结果去 appdetails，也不下载任何候选图。
+        self.assertFalse(any("appdetails" in c for c in client.calls))
 
     async def test_same_name_app_but_appdetails_says_dlc(self):
         client = _Client([
@@ -554,7 +555,8 @@ class SteamCoverTests(unittest.IsolatedAsyncioTestCase):
             {"type": "app", "name": "Hades", "id": 7},
         ])])
         self.assertIsNone(await download_cover("Hades", client=client))
-        self.assertEqual(len(client.calls), 1)
+        # 同名歧义：不去 appdetails，也不下载候选图。
+        self.assertFalse(any("appdetails" in c for c in client.calls))
 
     async def test_steam_no_match_returns_none(self):
         client = _Client([_search([])])

@@ -83,7 +83,8 @@ class CoverDownloadTests(unittest.IsolatedAsyncioTestCase):
         ):
             client = FakeClient([])
             self.assertIsNone(await download_cover("原神", client=client))
-            self.assertEqual(client.calls, [])
+            # 配置的固定地址越权时不会被请求；允许回退去查其它官方来源。
+            self.assertNotIn("https://evil.example/x.jpg", client.calls)
 
     async def test_rejects_http_source(self):
         with patch.dict(

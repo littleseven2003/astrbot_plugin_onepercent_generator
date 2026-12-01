@@ -773,8 +773,8 @@ class VersionSyncTests(unittest.TestCase):
     def test_plugin_register_matches_metadata(self):
         main_source = (PROJECT_DIR / "main.py").read_text(encoding="utf-8")
         metadata = (PROJECT_DIR / "metadata.yaml").read_text(encoding="utf-8")
-        self.assertIn('"0.5.1"', main_source)
-        self.assertIn("version: 0.5.1", metadata)
+        self.assertIn('"0.5.2"', main_source)
+        self.assertIn("version: 0.5.2", metadata)
 
 
 class ProtocolFinalOutputTests(unittest.IsolatedAsyncioTestCase):
