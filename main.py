@@ -19,7 +19,7 @@ from .model_config_api import ModelConfigAPI, _norm_base
 from .migration import migrate_legacy_config
 from .model_service import ModelService
 from .stats_store import StatsStore
-from .cover_image import download_cover
+from .cover_image import fetch_cover
 from .message_delivery import (
     FORWARD_SENDER_NAME,
     build_forward_nodes,
@@ -63,7 +63,7 @@ from .search_service import (
     "littleseven2003",
     "百分之一小作文生成器",
     "在QQ聊天中通过关键词触发，自动生成符合TapTap《百分之一》活动格式的游戏推荐帖",
-    "0.5.1",
+    "0.5.2",
 )
 class OnePercentGenerator(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -94,7 +94,7 @@ class OnePercentGenerator(Star):
             "原神", "星露谷物语", "艾尔登法环", "塞尔达传说：王国之泪", "博德之门3",
         ])
         # 封面下载器可在测试中替换，避免真实网络请求。
-        self.cover_fetcher = download_cover
+        self.cover_fetcher = fetch_cover
         self.config_center_api = ConfigCenterAPI(self)
         plugin_name = "astrbot_plugin_onepercent_generator"
         routes = (
@@ -784,8 +784,16 @@ class OnePercentGenerator(Star):
         except Exception:
             platform_name = ""
         image_bytes = None
+        image_credit = ""
         if platform_name:
-            image_bytes = await self.cover_fetcher(game_name)
+            cover = await self.cover_fetcher(game_name)
+            # 兼容旧注入：测试替身可能直接返回 bytes/None；新实现返回
+            # {"image": bytes, "credit": 许可署名}。
+            if isinstance(cover, dict):
+                image_bytes = cover.get("image")
+                image_credit = str(cover.get("credit") or "")
+            elif isinstance(cover, (bytes, bytearray)):
+                image_bytes = bytes(cover)
 
         # 生成信息固定七行：调用者、选定游戏、生成模型、Token消耗、
         # 搜索服务、搜索条目、限制窗口；详细诊断留在后台统计。
@@ -860,6 +868,7 @@ class OnePercentGenerator(Star):
                         info_text,
                         sender_name=FORWARD_SENDER_NAME,
                         sender_id=sender_uin,
+                        image_credit=image_credit,
                     ),
                 )
                 event.stop_event()
@@ -881,7 +890,8 @@ class OnePercentGenerator(Star):
                 )
 
         for kind, payload in fallback_segments(
-            title, post_text, image_bytes, info_text
+            title, post_text, image_bytes, info_text,
+            image_credit=image_credit,
         ):
             if kind == "image":
                 from astrbot.core.message.components import Image

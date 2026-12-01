@@ -84,17 +84,20 @@ def build_forward_nodes(
     info_text: str = "",
     sender_name: str = "",
     sender_id: str = "",
+    image_credit: str = "",
 ) -> object:
-    """组装四节点合并转发：标题、配图、帖文、生成信息。"""
+    """组装四节点合并转发：标题、配图（可带署名）、帖文、生成信息。"""
     Image, Node, Nodes, Plain = _components()
-    content_image = (
-        Image.fromBytes(image_bytes)
-        if image_bytes
-        else Plain(text=MISSING_IMAGE_TEXT)
-    )
+    if image_bytes:
+        content_image = [Image.fromBytes(image_bytes)]
+        # 许可图必须把许可与来源放在同一个图片节点内。
+        if image_credit:
+            content_image.append(Plain(text=image_credit))
+    else:
+        content_image = [Plain(text=MISSING_IMAGE_TEXT)]
     nodes = [
         Node(content=[Plain(text=title)], name=sender_name, uin=sender_id),
-        Node(content=[content_image], name=sender_name, uin=sender_id),
+        Node(content=content_image, name=sender_name, uin=sender_id),
         Node(
             content=[Plain(text=str(post_text or "").lstrip("\n"))],
             name=sender_name,
@@ -228,14 +231,17 @@ def split_message(text: str, limit: int = MESSAGE_CHUNK_LIMIT) -> list[str]:
 
 
 def fallback_segments(
-    title: str, post_text: str, image_bytes: bytes | None, info_text: str
+    title: str, post_text: str, image_bytes: bytes | None, info_text: str,
+    image_credit: str = "",
 ) -> list:
-    """普通消息降级：完整模板、有图附图、末尾生成信息。"""
+    """普通消息降级：完整模板、有图附图与署名、末尾生成信息。"""
     # post_text 保留标题后的原始换行，直接拼接即可逐字还原完整帖文。
     full_text = f"{title}\n{post_text}" if title else post_text
     segments: list = [("text", chunk) for chunk in split_message(full_text)]
     if image_bytes:
         segments.append(("image", image_bytes))
+        if image_credit:
+            segments.append(("text", image_credit))
     if info_text:
         segments.append(("text", info_text))
     return segments
